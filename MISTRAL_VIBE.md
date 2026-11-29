@@ -137,13 +137,12 @@ GET {base_url}/model-catalog?surface=vibe-code
 轮询间隔 3 秒，连续失败 3 次终止，等待授权总时长默认 5 分钟
 （`--timeout` 可调）。
 
-## 与 Google Antigravity 的区别
+## 凭据与协议特性
 
 - 凭据是普通平台 API key，不是 OAuth refresh token：不自动刷新，失效后
   重新 `login mistral`
 - 上游协议是 OpenAI 兼容的 Chat Completions：没有请求侧转换层，
-  `anthropic`、`google_antigravity` 等开关不适用；响应侧可选的
-  `mistral_compat` 仅做形状规整
+  `anthropic` 等开关不适用；响应侧可选的 `mistral_compat` 仅做形状规整
 
 ## 安全说明
 

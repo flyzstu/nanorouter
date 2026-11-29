@@ -138,6 +138,16 @@ func (s *zcodeCredentialStore) tokensForChannel(ctx context.Context, channel str
 	return c, true
 }
 
+// getExact 按精确渠道取凭据，不做跨渠道回退。
+func (s *zcodeCredentialStore) getExact(ctx context.Context, channel string) (ZcodeCredential, bool) {
+	entries, _ := s.load(ctx)
+	if channel != ZcodeChannelZai {
+		channel = ZcodeChannelBigmodel
+	}
+	c, ok := entries[channel]
+	return c, ok && c.APIKey != ""
+}
+
 // get 按渠道取凭据。跨渠道回退的取舍与文件源一致：bigmodel 优先于 zai。
 func (s *zcodeCredentialStore) get(ctx context.Context, channel string) (ZcodeCredential, bool) {
 	entries, _ := s.load(ctx)

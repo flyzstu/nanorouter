@@ -31,9 +31,10 @@ const (
 
 // liveSet 是一个按最后活跃时间过期的去重集合（会话键或调用方 IP）。
 type liveSet struct {
-	mu       sync.Mutex
-	lastSeen map[string]time.Time
-	capacity int
+	mu        sync.Mutex
+	lastSeen  map[string]time.Time
+	capacity  int
+	lastEvict time.Time
 }
 
 func newLiveSet(capacity int) *liveSet {
@@ -46,11 +47,17 @@ func (s *liveSet) touch(key string, now time.Time) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if key != "" {
+		// 先验容量再写：满表时每秒至多清扫一次过期项，仍满则 O(1) 拒收新键，防止表膨胀与每请求 O(N) 拷贝。
+		if _, exists := s.lastSeen[key]; !exists && len(s.lastSeen) >= s.capacity {
+			if now.Sub(s.lastEvict) >= time.Second {
+				s.evictExpired(now)
+				s.lastEvict = now
+			}
+			if len(s.lastSeen) >= s.capacity {
+				return len(s.lastSeen)
+			}
+		}
 		s.lastSeen[key] = now
-	}
-	// 惰性过期：map 增长到容量上限时才整表清扫，把正常路径压到 O(1)。
-	if len(s.lastSeen) > s.capacity {
-		s.evictExpired(now)
 	}
 	return len(s.lastSeen)
 }

@@ -134,5 +134,23 @@ func clampRequestMaxTokens(in map[string]any, u Candidate) (map[string]any, []st
 			clamped = append(clamped, field)
 		}
 	}
+	// 原生 /v1/messages 透传下，max_tokens 被钳制后必须保证 thinking.budget_tokens < max_tokens，
+	// 否则 Anthropic 上游会直接 400。
+	if maxTokens := number(out["max_tokens"]); maxTokens > 0 {
+		if thinking, ok := out["thinking"].(map[string]any); ok {
+			if budget := number(thinking["budget_tokens"]); budget >= maxTokens {
+				if maxTokens <= 1024 {
+					delete(out, "thinking")
+				} else {
+					clonedThinking := make(map[string]any, len(thinking))
+					for k, v := range thinking {
+						clonedThinking[k] = v
+					}
+					clonedThinking["budget_tokens"] = maxTokens - 1
+					out["thinking"] = clonedThinking
+				}
+			}
+		}
+	}
 	return out, clamped
 }

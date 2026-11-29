@@ -87,8 +87,14 @@ func detailNumber(v any, key string) int64 {
 }
 
 func number(v any) int64 {
-	if f, ok := v.(float64); ok {
-		return int64(f)
+	switch n := v.(type) {
+	case float64:
+		return int64(n)
+	case int:
+		return int64(n)
+	case int64:
+		return n
+	default:
+		return 0
 	}
-	return 0
 }

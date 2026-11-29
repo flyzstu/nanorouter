@@ -253,9 +253,12 @@ func (c *zcodeUsageCache) complete(cacheKey string, call *zcodeUsageCall, data j
 	}
 }
 
+const zcodeUsageCacheMaxEntries = 256
+
 func (c *zcodeUsageCache) store(cacheKey string, data json.RawMessage, err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	now := c.now()
 	// 失败不覆盖最后一份好数据：glm-usage 的语义是旧值在整个 stale 窗内
 	// 一直可读，直到某次成功刷新才被替换。仅当没有旧值时才落失败条目。
 	if err != nil {
@@ -264,7 +267,32 @@ func (c *zcodeUsageCache) store(cacheKey string, data json.RawMessage, err error
 			return
 		}
 	}
-	c.entries[cacheKey] = zcodeUsageEntry{data: data, fetchedAt: c.now(), err: err}
+	c.entries[cacheKey] = zcodeUsageEntry{data: data, fetchedAt: now, err: err}
+	// 淘汰超龄条目并兜底总条目上限，防止按小时和 days 组合的窗口键无限增长。
+	if len(c.entries) > zcodeUsageCacheMaxEntries {
+		for k, entry := range c.entries {
+			if k != cacheKey && now.Sub(entry.fetchedAt) >= zcodeUsageStaleTTL {
+				delete(c.entries, k)
+			}
+		}
+		for len(c.entries) > zcodeUsageCacheMaxEntries {
+			oldestKey := ""
+			var oldestAt time.Time
+			for k, entry := range c.entries {
+				if k == cacheKey {
+					continue
+				}
+				if oldestKey == "" || entry.fetchedAt.Before(oldestAt) {
+					oldestKey = k
+					oldestAt = entry.fetchedAt
+				}
+			}
+			if oldestKey == "" {
+				break
+			}
+			delete(c.entries, oldestKey)
+		}
+	}
 }
 
 // upstream 发起真正的上游请求。状态码优先于信封解析：4xx/5xx 是传输层
@@ -354,7 +382,11 @@ func decodeZcodeUsageEnvelope(body []byte, bizTolerant bool) (json.RawMessage, e
 			message = envelope.Msg
 		}
 		if message == "" {
-			message = fmt.Sprintf("错误码 %d", *envelope.Code)
+			if envelope.Code != nil {
+				message = fmt.Sprintf("错误码 %d", *envelope.Code)
+			} else {
+				message = "success=false"
+			}
 		}
 		return nil, fmt.Errorf("zcode usage 上游错误: %s", message)
 	}
@@ -456,11 +488,12 @@ func (r *Router) zcodeUsageHandler(w http.ResponseWriter, q *http.Request) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(q.Context()), zcodeUsageTimeout+2*time.Second)
 	defer cancel()
 
-	// 凭据与生成路径同一条链：数据库 → 凭据文件，bigmodel 优先于 zai。
+	// 精确按渠道查找凭据（bigmodel 优先于 zai），不做跨渠道回退，
+	// 避免把仅有的 zai 凭据错发到 bigmodel.cn。
 	channel := ZcodeChannelBigmodel
-	token := r.resolveCandidateAPIKey(ctx, Candidate{ZcodeTokenFile: true, ZcodeChannel: channel})
+	token := r.resolveExactZcodeAPIKey(ctx, channel)
 	if token == "" {
-		token = r.resolveCandidateAPIKey(ctx, Candidate{ZcodeTokenFile: true, ZcodeChannel: ZcodeChannelZai})
+		token = r.resolveExactZcodeAPIKey(ctx, ZcodeChannelZai)
 		if token != "" {
 			channel = ZcodeChannelZai
 		}

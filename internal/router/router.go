@@ -27,6 +27,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 )
 
 const maxRequestBody = 16 << 20
@@ -154,6 +155,7 @@ func NewWithLogger(cfg Config, db *sql.DB, logger *zap.Logger) (*Router, error) 
 		logger = zap.NewNop()
 	}
 	r := &Router{cfg: cfg, db: NewStoreWithConfig(db, cfg.Database), client: newUpstreamHTTPClient(), userAgent: cfg.UserAgent, states: map[string]*state{}, limiters: map[string]*candidateLimiter{}, admission: newAdmissionController(cfg.Backpressure), retryBudgets: map[string]*retryBudget{}, next: map[string]int{}, registry: prometheus.NewRegistry(), logger: logger, retryWait: waitForRetry, candidates: map[string]Candidate{}, zcodeCredentials: newZcodeCredentialStore(db), apiKeys: newAPIKeyStore(db)}
+	r.db.logger = logger
 	r.retryBackoff = func(retry int) time.Duration {
 		return jitteredExponentialBackoff(retry, cfg.Retry.BaseDelay, cfg.Retry.MaxDelay)
 	}
@@ -747,14 +749,14 @@ func routeModelMetadata(route Route) map[string]any {
 	allAnthropic := true
 	anyVision := false
 	for _, candidate := range route.Candidates {
-		if !candidate.IsAggregateEnabled() {
+		if !candidate.IsEnabled() || !candidate.IsAggregateEnabled() {
 			continue
 		}
 		aggregate++
 		if !candidate.Anthropic {
 			allAnthropic = false
 		}
-		if candidate.IsEnabled() && candidate.Vision {
+		if candidate.Vision {
 			anyVision = true
 		}
 		if candidate.ContextLength <= 0 {
@@ -897,7 +899,7 @@ func (r *Router) proxy(endpoint string, defaultRoutes ...string) http.HandlerFun
 		// 只修改 model 字段，其他 OpenAI/Responses 字段透明保留，
 		// 因而 tools、图片、response_format 等新字段不需要网关逐一适配。
 		for {
-			u, ok := r.pick(routeName, route, endpoint, attempted, sessionAffinity, requireVision)
+			u, ok, reservedProbe := r.pickWithProbe(routeName, route, endpoint, attempted, sessionAffinity, requireVision)
 			if !ok {
 				if pending, retryable := earliestPendingRetry(pendingRetries); retryable {
 					delay := time.Until(pending.At)
@@ -953,7 +955,9 @@ func (r *Router) proxy(endpoint string, defaultRoutes ...string) http.HandlerFun
 			var prepared preparedAttempt
 			prepErr := r.prepareAttempt(ctx, payload, u, endpoint, requestID, routeName, &prepared)
 			if prepErr != nil {
-				r.releaseProbe(u)
+				if reservedProbe {
+					r.releaseProbe(u)
+				}
 				writeAPIErrorDialect(w, http.StatusBadRequest, prepErr.message, prepErr.code, endpoint)
 				r.logRequestFailed(requestID, endpoint, routeName, streamed, http.StatusBadRequest, attempt, time.Since(startedAt), prepErr.code)
 				return
@@ -968,14 +972,16 @@ func (r *Router) proxy(endpoint string, defaultRoutes ...string) http.HandlerFun
 			queueStart := time.Now()
 			release, acquired := r.acquire(ctx, u)
 			if !acquired {
-				r.releaseProbe(u)
+				if reservedProbe {
+					r.releaseProbe(u)
+				}
 				concurrencyLimited = true
 				queueLatency := int(time.Since(queueStart).Milliseconds())
 				r.queueWait.WithLabelValues(routeName, u.ID, endpoint, "timeout").Observe(time.Since(queueStart).Seconds())
 				r.record(requestID, routeName, u, endpoint, http.StatusTooManyRequests, queueLatency, streamed, attempt, Usage{Source: "unavailable"}, "concurrency", meta)
 				r.failovers.WithLabelValues(routeName, "concurrency_limit").Inc()
 				if r.logger.Core().Enabled(zap.WarnLevel) {
-					r.logger.Warn(r.logMessage("upstream_attempt_finished"), eventFields("upstream_attempt_finished", append(failureLogFields(requestID, routeName, u, endpoint, attempt, queueLatency, streamed, http.StatusTooManyRequests, "concurrency_limit", true, credential), zap.String("attempt_phase", "queue"))...)...)
+					r.logger.Warn(r.logMessage("upstream_attempt_finished"), eventFields("upstream_attempt_finished", append(failureLogFields(requestID, routeName, u, endpoint, attempt, queueLatency, streamed, http.StatusTooManyRequests, "concurrency_limit", true), zap.String("attempt_phase", "queue"))...)...)
 				}
 				attempt++
 				continue
@@ -994,7 +1000,9 @@ func (r *Router) proxy(endpoint string, defaultRoutes ...string) http.HandlerFun
 				r.retryBudgetTokens.WithLabelValues(routeName).Set(tokens)
 				if !allowed {
 					release()
-					r.releaseProbe(u)
+					if reservedProbe {
+						r.releaseProbe(u)
+					}
 					r.retryBudgetDenied.WithLabelValues(routeName).Inc()
 					writeAPIErrorDialect(w, http.StatusTooManyRequests, "route retry budget exhausted", "retry_budget_exhausted", endpoint)
 					r.logRequestFailed(requestID, endpoint, routeName, streamed, http.StatusTooManyRequests, attempt, time.Since(startedAt), "retry_budget_exhausted")
@@ -1018,7 +1026,8 @@ func (r *Router) proxy(endpoint string, defaultRoutes ...string) http.HandlerFun
 				u: u, attempt: attempt, streamed: streamed,
 				adaptedResponses: adaptedResponses, upstreamEndpoint: upstreamEndpoint,
 				mistralCompat: mistralCompat, streamUsage: streamUsage,
-				credential: credential, latency: latency,
+				reservedProbe: reservedProbe,
+				credential:    credential, latency: latency,
 				start: start, startedAt: startedAt, meta: meta,
 			}
 			if err != nil {
@@ -1044,7 +1053,13 @@ func (r *Router) proxy(endpoint string, defaultRoutes ...string) http.HandlerFun
 						pendingRetries = make(map[string]pendingCandidateRetry, 1)
 					}
 					pendingRetries[u.ID] = *result.pending
-					r.failUntil(u, result.pending.At)
+					// 若本次持有半开探活租约（10~15s），先释放租约再写入更短的重试退避时间，
+					// 避免探活租约把请求内重试卡死。
+					if reservedProbe {
+						r.releaseProbe(u)
+					}
+					// 请求内退避只延后下次选中时间，不递增 failures，避免开启探活的候选被直接锁死。
+					r.retryUntil(u, result.pending.At)
 				}
 				if result.handled {
 					return
@@ -1052,10 +1067,10 @@ func (r *Router) proxy(endpoint string, defaultRoutes ...string) http.HandlerFun
 				attempt++
 				continue
 			}
-			w.Header().Set("X-Nanorouter-Route", routeName)
-			w.Header().Set("X-Nanorouter-Upstream", u.ID)
-			w.Header().Set("X-Nanorouter-Attempts", fmt.Sprint(attempt+1))
 			if streamed {
+				w.Header().Set("X-Nanorouter-Route", routeName)
+				w.Header().Set("X-Nanorouter-Upstream", u.ID)
+				w.Header().Set("X-Nanorouter-Attempts", fmt.Sprint(attempt+1))
 				r.handleStreamingResponse(w, resp, attemptState)
 			} else if r.handleNonStreamingResponse(w, resp, attemptState) {
 				attempt++
@@ -1072,7 +1087,7 @@ type preparedAttempt struct {
 	upstreamEndpoint string
 	adaptedResponses bool
 	// mistralCompat 表示本次上游响应需要 Mistral→OpenAI 规整；
-	// 经 Anthropic/Gemini 翻译的候选由各自适配器负责，不叠加。
+	// 经 Anthropic 翻译的候选由其适配器负责，不叠加。
 	mistralCompat bool
 	// streamUsage 记录下游是否请求了 stream_options.include_usage，
 	// 决定流式适配器是否补发 choices:[] usage 尾帧。
@@ -1122,15 +1137,6 @@ func (r *Router) prepareAttempt(ctx context.Context, payload map[string]any, u C
 		}
 		prepared.payload, prepared.upstreamEndpoint = adapted, "messages"
 	}
-	// Google Antigravity 需要将 OpenAI 格式转换为 Gemini 格式
-	if u.GoogleAntigravity {
-		geminiReq, err := convertOpenAIToGemini(prepared.payload)
-		if err != nil {
-			return &proxyRequestError{code: "unsupported_openai_feature", message: err.Error()}
-		}
-		prepared.payload = geminiReq
-		prepared.upstreamEndpoint = "gemini" // 自定义端点标识
-	}
 	// 解析一次凭据仅供日志脱敏：上游可能把 Authorization 回显进错误
 	// 消息，key 不能随该字段进日志。真正的取用发生在 do() 内部。
 	prepared.credential = r.resolveCandidateAPIKey(ctx, u)
@@ -1144,8 +1150,8 @@ func (r *Router) prepareAttempt(ctx context.Context, payload map[string]any, u C
 		}
 	}
 	prepared.payload["model"] = u.Model
-	// 只规整最终仍是 Chat Completions 的响应；Anthropic/Gemini 候选即使
-	// 误配 mistral_compat，也由各自协议适配器处理且配置校验已拒绝。
+	// 只规整最终仍是 Chat Completions 的响应；Anthropic 候选即使
+	// 误配 mistral_compat，也由协议适配器处理且配置校验已拒绝。
 	prepared.mistralCompat = u.MistralCompat && prepared.upstreamEndpoint == "chat_completions"
 	if prepared.mistralCompat {
 		// temperature=0 的请求补 top_p=1，否则 Mistral 以 3054 拒绝。
@@ -1171,6 +1177,7 @@ type proxyAttempt struct {
 	adaptedResponses bool
 	mistralCompat    bool
 	streamUsage      bool
+	reservedProbe    bool
 	credential       string
 	upstreamEndpoint string
 	latency          int
@@ -1194,8 +1201,6 @@ func (r *Router) handleStreamingResponse(w http.ResponseWriter, resp *http.Respo
 		usage, streamErr = r.streamMessagesAsChat(w, resp, true, a.routeName)
 	case a.u.Anthropic && a.endpoint == "chat_completions" && a.upstreamEndpoint == "messages":
 		usage, streamErr = r.streamMessagesAsChat(w, resp, false, a.routeName)
-	case a.u.GoogleAntigravity && a.upstreamEndpoint == "gemini":
-		usage, streamErr = r.streamGeminiAsChat(w, resp, a.routeName)
 	case a.adaptedResponses:
 		usage, streamErr = r.streamChatAsResponses(w, resp, a.routeName)
 	default:
@@ -1224,6 +1229,7 @@ func (r *Router) handleStreamingResponse(w http.ResponseWriter, resp *http.Respo
 		// 只有真正的上游流错误才需要冷却并计入故障切换。
 		clientCanceled := a.request.Context().Err() != nil
 		kind, outcome, status := "stream", "stream_interrupted", 0
+		upstreamFault := false
 		switch {
 		case clientCanceled:
 			kind, outcome, status = "client_canceled", "client_canceled", 499
@@ -1232,9 +1238,12 @@ func (r *Router) handleStreamingResponse(w http.ResponseWriter, resp *http.Respo
 		case a.ctx.Err() != nil:
 			kind, outcome, status = "request_timeout", "request_timeout", http.StatusGatewayTimeout
 		default:
+			upstreamFault = true
 			r.fail(a.routeName, a.u, 30*time.Second)
 		}
-		r.releaseProbe(a.u)
+		if a.reservedProbe && !upstreamFault {
+			r.releaseProbe(a.u)
+		}
 		r.record(a.requestID, a.routeName, a.u, a.endpoint, status, duration, true, a.attempt, usage, kind, a.meta)
 		r.logRequestFailed(a.requestID, a.endpoint, a.routeName, true, status, a.attempt+1, time.Since(a.startedAt), outcome)
 		return
@@ -1274,7 +1283,9 @@ func (r *Router) handleAttemptError(w http.ResponseWriter, err error, a proxyAtt
 	}
 	r.record(a.requestID, a.routeName, a.u, a.endpoint, status, a.latency, a.streamed, a.attempt, Usage{Source: "unavailable"}, kind, a.meta)
 	if clientCanceled {
-		r.releaseProbe(a.u)
+		if a.reservedProbe {
+			r.releaseProbe(a.u)
+		}
 		if a.ctx.Err() != nil {
 			r.logRequestFailed(a.requestID, a.endpoint, a.routeName, a.streamed, 499, a.attempt+1, time.Since(a.startedAt), "client_canceled")
 			return false
@@ -1284,8 +1295,9 @@ func (r *Router) handleAttemptError(w http.ResponseWriter, err error, a proxyAtt
 	r.fail(a.routeName, a.u, 30*time.Second)
 	r.failovers.WithLabelValues(a.routeName, kind).Inc()
 	if r.logger.Core().Enabled(zap.WarnLevel) {
-		fields := failureLogFields(a.requestID, a.routeName, a.u, a.endpoint, a.attempt, a.latency, a.streamed, status, outcome, true, a.credential)
+		fields := failureLogFields(a.requestID, a.routeName, a.u, a.endpoint, a.attempt, a.latency, a.streamed, status, outcome, true)
 		fields = append(fields, zap.Error(err))
+		fields = redactLogFields(fields, a.credential)
 		r.logger.Warn(r.logMessage("upstream_attempt_finished"), eventFields("upstream_attempt_finished", fields...)...)
 	}
 	if a.ctx.Err() != nil {
@@ -1328,8 +1340,9 @@ func (r *Router) handleUpstreamFailure(w http.ResponseWriter, resp *http.Respons
 		a.release()
 		r.record(a.requestID, a.routeName, a.u, a.endpoint, resp.StatusCode, a.latency, a.streamed, a.attempt, Usage{Source: "unavailable"}, "client", a.meta)
 		if r.logger.Core().Enabled(zap.WarnLevel) {
-			fields := failureLogFields(a.requestID, a.routeName, a.u, a.endpoint, a.attempt, a.latency, a.streamed, resp.StatusCode, "upstream_rejected", false, a.credential)
+			fields := failureLogFields(a.requestID, a.routeName, a.u, a.endpoint, a.attempt, a.latency, a.streamed, resp.StatusCode, "upstream_rejected", false)
 			fields = append(fields, upstreamError.logFields(true)...)
+			fields = redactLogFields(fields, a.credential)
 			r.logger.Warn(r.logMessage("upstream_attempt_finished"), eventFields("upstream_attempt_finished", fields...)...)
 		}
 		r.logRequestFailed(a.requestID, a.endpoint, a.routeName, a.streamed, resp.StatusCode, a.attempt+1, time.Since(a.startedAt), "upstream_rejected")
@@ -1354,8 +1367,9 @@ func (r *Router) handleUpstreamFailure(w http.ResponseWriter, resp *http.Respons
 	r.record(a.requestID, a.routeName, a.u, a.endpoint, resp.StatusCode, a.latency, a.streamed, a.attempt, Usage{Source: "unavailable"}, "upstream", a.meta)
 	r.failovers.WithLabelValues(a.routeName, http.StatusText(resp.StatusCode)).Inc()
 	if r.logger.Core().Enabled(zap.WarnLevel) {
-		fields := failureLogFields(a.requestID, a.routeName, a.u, a.endpoint, a.attempt, a.latency, a.streamed, resp.StatusCode, "upstream_unavailable", true, a.credential)
+		fields := failureLogFields(a.requestID, a.routeName, a.u, a.endpoint, a.attempt, a.latency, a.streamed, resp.StatusCode, "upstream_unavailable", true)
 		fields = append(fields, upstreamError.logFields(true)...)
+		fields = redactLogFields(fields, a.credential)
 		r.logger.Warn(r.logMessage("upstream_attempt_finished"), eventFields("upstream_attempt_finished", fields...)...)
 	}
 	return result
@@ -1380,9 +1394,19 @@ func (r *Router) handleNonStreamingResponse(w http.ResponseWriter, resp *http.Re
 		// 客户端取消会中断响应体读取，但这不是上游故障：释放探活租约
 		// 并直接返回，冷却候选会让紧随其后的正常请求误判为全部不可用。
 		if a.request.Context().Err() != nil {
-			r.releaseProbe(a.u)
+			if a.reservedProbe {
+				r.releaseProbe(a.u)
+			}
 			r.record(a.requestID, a.routeName, a.u, a.endpoint, 499, int(time.Since(a.start).Milliseconds()), false, a.attempt, Usage{Source: "unavailable"}, "client_canceled", a.meta)
 			r.logRequestFailed(a.requestID, a.endpoint, a.routeName, false, 499, a.attempt+1, time.Since(a.startedAt), "client_canceled")
+			return false
+		}
+		if a.ctx.Err() != nil {
+			// 全局超时已到：不再切换健康备选，避免把已过期 ctx 传给下一个候选导致连带冷却。
+			r.fail(a.routeName, a.u, 30*time.Second)
+			writeAPIErrorDialect(w, http.StatusGatewayTimeout, "request deadline exceeded", "request_timeout", a.endpoint)
+			r.record(a.requestID, a.routeName, a.u, a.endpoint, http.StatusGatewayTimeout, int(time.Since(a.start).Milliseconds()), false, a.attempt, Usage{Source: "unavailable"}, "request_timeout", a.meta)
+			r.logRequestFailed(a.requestID, a.endpoint, a.routeName, false, http.StatusGatewayTimeout, a.attempt+1, time.Since(a.startedAt), "request_timeout")
 			return false
 		}
 		r.fail(a.routeName, a.u, 30*time.Second)
@@ -1432,20 +1456,12 @@ func (r *Router) handleNonStreamingResponse(w http.ResponseWriter, resp *http.Re
 			return false
 		}
 		w.Header().Set("Content-Type", "application/json")
-	} else if a.u.GoogleAntigravity {
-		// 将 Gemini 响应转换为 OpenAI 格式
-		b, err = convertGeminiToOpenAI(b, a.routeName)
-		if err != nil {
-			a.release()
-			writeAPIErrorDialect(w, http.StatusBadGateway, "cannot adapt upstream gemini response: "+err.Error(), "upstream_error", a.endpoint)
-			r.record(a.requestID, a.routeName, a.u, a.endpoint, resp.StatusCode, a.latency, false, a.attempt, Usage{Source: "unavailable"}, "upstream", a.meta)
-			r.logRequestFailed(a.requestID, a.endpoint, a.routeName, false, http.StatusBadGateway, a.attempt+1, time.Since(a.startedAt), "response_adaptation_failed")
-			return false
-		}
-		w.Header().Set("Content-Type", "application/json")
 	} else {
 		r.copyHeaders(w, resp.Header)
 	}
+	w.Header().Set("X-Nanorouter-Route", a.routeName)
+	w.Header().Set("X-Nanorouter-Upstream", a.u.ID)
+	w.Header().Set("X-Nanorouter-Attempts", fmt.Sprint(a.attempt+1))
 	w.WriteHeader(resp.StatusCode)
 	_, _ = w.Write(b)
 	a.release()
@@ -1628,18 +1644,30 @@ func eventFields(event string, fields ...zap.Field) []zap.Field {
 	return append([]zap.Field{zap.String("event", event)}, fields...)
 }
 
-func failureLogFields(requestID, route string, u Candidate, endpoint string, attempt, ttfb int, streamed bool, status int, outcome string, retryable bool, credential string) []zap.Field {
+func failureLogFields(requestID, route string, u Candidate, endpoint string, attempt, ttfb int, streamed bool, status int, outcome string, retryable bool) []zap.Field {
 	fields := requestLogFields(requestID, route, u, endpoint, attempt, ttfb, streamed, status)
-	fields = append(fields, zap.String("outcome", outcome), zap.Bool("retryable", retryable))
-	// 纵深防御：上游把 Authorization/x-api-key 回显进错误消息时（被入侵
-	// 或镜像上游可为之），key 不得随 upstream_error_message 进日志。
-	if key := credential; key != "" {
-		for i, field := range fields {
-			if field.Key != "upstream_error_message" {
-				continue
+	return append(fields, zap.String("outcome", outcome), zap.Bool("retryable", retryable))
+}
+
+// redactLogFields 纵深防御：上游把 Authorization/x-api-key 回显进错误消息、详情或
+// 传输错误时（被入侵或镜像上游可为之），key 不得随日志落盘。必须在所有错误字段追加后调用。
+func redactLogFields(fields []zap.Field, credential string) []zap.Field {
+	if credential == "" {
+		return fields
+	}
+	for i, field := range fields {
+		switch field.Key {
+		case "upstream_error_message", "upstream_error_detail":
+			if field.String != "" && strings.Contains(field.String, credential) {
+				fields[i] = zap.String(field.Key, strings.ReplaceAll(field.String, credential, "***"))
 			}
-			if value := field.String; value != "" && strings.Contains(value, key) {
-				fields[i] = zap.String(field.Key, strings.ReplaceAll(value, key, "***"))
+		case "error":
+			if field.Type == zapcore.ErrorType {
+				if err, ok := field.Interface.(error); ok && err != nil {
+					if msg := err.Error(); strings.Contains(msg, credential) {
+						fields[i] = zap.String(field.Key, strings.ReplaceAll(msg, credential, "***"))
+					}
+				}
 			}
 		}
 	}
@@ -1671,31 +1699,6 @@ func (r *Router) do(ctx context.Context, u Candidate, endpoint string, streamed 
 	// 翻译后），路径按 显式覆盖 > 渠道网关路径 > v1/messages 解析。
 	if u.Anthropic && endpoint == "messages" {
 		path = zcodeMessagesPath(u)
-	}
-	// Google Antigravity（Cloud Code Assist）不是标准 Gemini API：model 不进
-	// URL，路径按流式/非流式选 v1internal:*，请求体外还要包一层
-	// {project, model, request} 信封（对齐 oh-my-pi，不发 requestType）。
-	if u.GoogleAntigravity && endpoint == "gemini" {
-		if streamed {
-			path = "v1internal:streamGenerateContent?alt=sse"
-		} else {
-			path = "v1internal:generateContent"
-		}
-		projectID, err := r.getGoogleProjectID()
-		if err != nil {
-			return nil, fmt.Errorf("google antigravity project id: %w", err)
-		}
-		if projectID == "" {
-			return nil, errors.New("google antigravity: project_id missing in google_token.json")
-		}
-		body, err = json.Marshal(map[string]any{
-			"project": projectID,
-			"model":   u.Model,
-			"request": payload,
-		})
-		if err != nil {
-			return nil, err
-		}
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/"+path, bytes.NewReader(body))
 	if err != nil {
@@ -1753,20 +1756,6 @@ func (r *Router) do(ctx context.Context, u Candidate, endpoint string, streamed 
 				req.Header.Set(name, value)
 			}
 		}
-	} else if u.GoogleAntigravity {
-		// Google Antigravity 使用 OAuth token 认证
-		accessToken, err := r.getGoogleAccessToken(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("get google access token: %w", err)
-		}
-		req.Header.Set("Authorization", "Bearer "+accessToken)
-
-		// 设置 Antigravity 特定的请求头（模拟官方客户端）
-		req.Header.Set("User-Agent", "antigravity/hub/2.26.0 (aidev_client; os_type=linux; arch=amd64)")
-		// 不要手动设置 Accept-Encoding: gzip——显式设置会关闭 net/http 的
-		// 透明解压，resp.Body 变成原始 gzip 字节，后续 JSON/SSE 解析全挂。
-		// project_id 已随 {project, model, request} 信封放在请求体里，
-		// 不再追加 ?project= 查询参数。
 	} else if u.MistralTokenFile {
 		// Mistral Vibe 凭据：标准 OpenAI 兼容 Bearer，key 来自凭据文件
 		// （login mistral 写入）。与 credential 主链一致：env 命中优先，
@@ -1858,6 +1847,11 @@ func newUpstreamHTTPClient() *http.Client {
 }
 
 func (r *Router) pick(name string, route Route, endpoint string, excluded map[string]bool, sessionAffinity string, requireVision bool) (Candidate, bool) {
+	u, ok, _ := r.pickWithProbe(name, route, endpoint, excluded, sessionAffinity, requireVision)
+	return u, ok
+}
+
+func (r *Router) pickWithProbe(name string, route Route, endpoint string, excluded map[string]bool, sessionAffinity string, requireVision bool) (Candidate, bool, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	// 用累计权重定位槽位，避免为大 weight 展开重复候选切片。
@@ -1870,7 +1864,7 @@ func (r *Router) pick(name string, route Route, endpoint string, excluded map[st
 		}
 	}
 	if totalWeight == 0 {
-		return Candidate{}, false
+		return Candidate{}, false, false
 	}
 	slot := 0
 	if sessionAffinity != "" {
@@ -1887,12 +1881,12 @@ func (r *Router) pick(name string, route Route, endpoint string, excluded map[st
 		}
 		weight := max(1, u.Weight)
 		if slot < weight {
-			r.reserveProbeLocked(u, now)
-			return u, true
+			reserved := r.reserveProbeLocked(u, now)
+			return u, true, reserved
 		}
 		slot -= weight
 	}
-	return Candidate{}, false
+	return Candidate{}, false, false
 }
 
 func (r *Router) candidateEligible(u Candidate, endpoint string, excluded map[string]bool, now time.Time, requireVision bool) bool {
@@ -1918,19 +1912,21 @@ func (r *Router) candidateEligible(u Candidate, endpoint string, excluded map[st
 		return true
 	}
 	if r.isProbeEnabled(u) {
-		return st.failures == 0
+		return st.failures == 0 && !now.Before(st.until)
 	}
 	return !now.Before(st.until)
 }
 
-func (r *Router) reserveProbeLocked(u Candidate, now time.Time) {
+func (r *Router) reserveProbeLocked(u Candidate, now time.Time) bool {
 	if st := r.states[u.ID]; st != nil && st.failures > 0 && !now.Before(st.until) {
 		lease := u.AttemptTimeout
 		if lease <= 0 || lease > 15*time.Second {
 			lease = 10 * time.Second
 		}
 		st.until = now.Add(lease)
+		return true
 	}
+	return false
 }
 
 func (r *Router) releaseProbe(u Candidate) {
@@ -1974,6 +1970,21 @@ func (r *Router) failUntil(u Candidate, until time.Time) {
 	}
 	s.failures++
 	s.until = until
+}
+
+// retryUntil 只设置请求内临时退避截止时间，不递增 failures，避免把尚未耗尽重试的
+// 探活候选提前送入熔断状态。
+func (r *Router) retryUntil(u Candidate, until time.Time) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	s := r.states[u.ID]
+	if s == nil {
+		s = &state{}
+		r.states[u.ID] = s
+	}
+	if until.After(s.until) {
+		s.until = until
+	}
 }
 func (r *Router) success(u Candidate) {
 	r.mu.Lock()
@@ -2068,9 +2079,11 @@ func (r *Router) stream(w http.ResponseWriter, resp *http.Response) (Usage, erro
 	usage := Usage{Source: "unavailable"}
 	finishReason := ""
 	for {
-		line, err := reader.ReadBytes('\n')
+		line, err := readSSELine(reader, maxUpstreamResponseBody)
 		if len(line) > 0 {
-			_, _ = w.Write(line)
+			if _, writeErr := w.Write(line); writeErr != nil {
+				return usage, writeErr
+			}
 			trimmed := bytes.TrimSpace(line)
 			if bytes.HasPrefix(trimmed, []byte("data:")) {
 				payload := bytes.TrimSpace(bytes.TrimPrefix(trimmed, []byte("data:")))

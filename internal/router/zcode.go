@@ -326,7 +326,7 @@ func (r *Router) resolveCandidateAPIKey(ctx context.Context, u Candidate) string
 	}
 	// 文件源同样走 PAT 续期：login zcode 写入的分组文件含位置三元组
 	// 与 OAuth token；官方 v2/参考文件无此信息，退回原样返回。
-	if key := r.patForFileRecord(ctx, u.ZcodeChannel); key != "" {
+	if key := r.patForFileRecord(ctx, u.ZcodeChannel, true); key != "" {
 		return key
 	}
 	return zcodeTokenFileKey(u.ZcodeChannel)
@@ -338,15 +338,12 @@ func (r *Router) resolveCandidateAPIKey(ctx context.Context, u Candidate) string
 // 不再向后拼接，避免把两次登录的凭据混在一台机器上。文件内分组键缺失时
 // 回退另一分组（dsh 的 grouped[provider] ?? bigmodel ?? zai 语义）——
 // 切换渠道的用户不应静默丢失凭据。
-func zcodeTokenFileKey(channel string) string {
-	if channel != ZcodeChannelZai {
-		channel = ZcodeChannelBigmodel
-	}
+func zcodeTokenFileEntries() map[string]string {
 	zcodeTokenCache.Lock()
 	defer zcodeTokenCache.Unlock()
 	now := time.Now()
 	if zcodeTokenCache.value != nil && now.Sub(zcodeTokenCache.at) < zcodeTokenStoreTTL {
-		return zcodeTokenCache.value[channel]
+		return zcodeTokenCache.value
 	}
 	entries := map[string]string{}
 	if path := ZcodeTokenStorePath(); path != "" {
@@ -372,18 +369,47 @@ func zcodeTokenFileKey(channel string) string {
 	}
 	zcodeTokenCache.at = now
 	zcodeTokenCache.value = entries
+	return entries
+}
+
+func zcodeTokenFileKey(channel string) string {
+	if channel != ZcodeChannelZai {
+		channel = ZcodeChannelBigmodel
+	}
+	entries := zcodeTokenFileEntries()
 	if key := entries[channel]; key != "" {
 		return key
 	}
 	// 跨分组回退：bigmodel 优先于 zai，与请求路径的解析顺序一致。
-	// 权衡（与 dsh 语义一致）：这会把 A 渠道签发的 key 发往 B 渠道的
-	// 网关——功能上必然 401，但活体凭据会出现在对端访问日志里。切换
-	// 渠道的用户应在凭据文件补上对应分组，而不是依赖回退。
+	// 缓存命中与未命中走同一逻辑，避免 5 秒内第二次调用丢回退。
 	fallback := ZcodeChannelBigmodel
 	if channel == fallback {
 		fallback = ZcodeChannelZai
 	}
 	return entries[fallback]
+}
+
+// zcodeTokenFileKeyExact 只返回目标渠道自身的凭据，不做跨渠道回退。
+func zcodeTokenFileKeyExact(channel string) string {
+	if channel != ZcodeChannelZai {
+		channel = ZcodeChannelBigmodel
+	}
+	return zcodeTokenFileEntries()[channel]
+}
+
+// resolveExactZcodeAPIKey 按精确渠道从数据库或凭据文件解析 ZCode API key（不跨渠道回退）。
+func (r *Router) resolveExactZcodeAPIKey(ctx context.Context, channel string) string {
+	if channel != ZcodeChannelZai {
+		channel = ZcodeChannelBigmodel
+	}
+	if r.zcodeCredentials != nil {
+		if cred, ok := r.zcodeCredentials.getExact(ctx, channel); ok {
+			if token := r.patForStoredCredential(ctx, cred); token != "" {
+				return token
+			}
+		}
+	}
+	return r.patForFileRecord(ctx, channel, false)
 }
 
 // parseZcodeTokenStoreFile 解析一个凭据文件为 {渠道: key}。文件缺失或

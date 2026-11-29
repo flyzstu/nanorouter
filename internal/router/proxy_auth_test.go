@@ -10,6 +10,8 @@ import (
 // 候选指向不可达地址：认证层测试不触达真实上游。
 func newProxyAuthTestRouter(t *testing.T) *Router {
 	t.Helper()
+	// 隔离 HOME，避免本机 ~/.nanorouter 凭据触发真实外呼。
+	t.Setenv("HOME", t.TempDir())
 	t.Setenv("NANOROUTER_PROXY_AUTH_TEST_KEY", "secret-key")
 	r, err := New(Config{
 		AuthEnv:   "NANOROUTER_PROXY_AUTH_TEST_KEY",

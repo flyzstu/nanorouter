@@ -229,7 +229,11 @@ func responseTextFormatToChat(raw any) (any, error) {
 	if !ok {
 		return nil, fmt.Errorf("text must be an object")
 	}
-	format, ok := text["format"].(map[string]any)
+	rawFormat, exists := text["format"]
+	if !exists || rawFormat == nil {
+		return nil, nil
+	}
+	format, ok := rawFormat.(map[string]any)
 	if !ok {
 		return nil, fmt.Errorf("text.format must be an object")
 	}
@@ -319,7 +323,7 @@ func (r *Router) streamChatAsResponses(w http.ResponseWriter, resp *http.Respons
 	reader := acquireSSEReader(resp.Body)
 	defer releaseSSEReader(reader)
 	for {
-		line, err := reader.ReadBytes('\n')
+		line, err := readSSELine(reader, maxUpstreamResponseBody)
 		trimmed := bytes.TrimSpace(line)
 		if bytes.HasPrefix(trimmed, []byte("data:")) {
 			payload := bytes.TrimSpace(bytes.TrimPrefix(trimmed, []byte("data:")))

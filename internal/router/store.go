@@ -9,6 +9,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"go.uber.org/zap"
 )
 
 var errLedgerQueueFull = errors.New("ledger async queue is full")
@@ -132,6 +134,7 @@ type Store struct {
 	dropped     atomic.Uint64
 	writeErrors atomic.Uint64
 	closed      atomic.Bool
+	logger      *zap.Logger
 
 	summaryMu     sync.Mutex
 	summaryLoadMu sync.Mutex
@@ -197,18 +200,26 @@ func (s *Store) run() {
 	}
 }
 
+func (s *Store) logFlushError(stage string, count int, err error) {
+	if s.logger != nil {
+		s.logger.Warn("ledger_flush_failed", zap.String("stage", stage), zap.Int("records", count), zap.Error(err))
+	}
+}
+
 func (s *Store) flush(records []Record) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		s.writeErrors.Add(uint64(len(records)))
+		s.logFlushError("begin", len(records), err)
 		return
 	}
 	stmt, err := tx.PrepareContext(ctx, s.insertQuery)
 	if err != nil {
 		_ = tx.Rollback()
 		s.writeErrors.Add(uint64(len(records)))
+		s.logFlushError("prepare", len(records), err)
 		return
 	}
 	for _, record := range records {
@@ -216,12 +227,14 @@ func (s *Store) flush(records []Record) {
 			_ = stmt.Close()
 			_ = tx.Rollback()
 			s.writeErrors.Add(uint64(len(records)))
+			s.logFlushError("exec", len(records), err)
 			return
 		}
 	}
 	_ = stmt.Close()
 	if err := tx.Commit(); err != nil {
 		s.writeErrors.Add(uint64(len(records)))
+		s.logFlushError("commit", len(records), err)
 	}
 }
 

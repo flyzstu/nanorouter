@@ -126,6 +126,9 @@ func (r *Router) refreshVibeCatalog(ctx context.Context) bool {
 		}
 		healthy++
 		for _, model := range models {
+			// /v1/models 发布的图片能力必须与候选自身 vision 声明取交集，
+			// 与 vibeRouteForModel 的路由判定保持一致。
+			model.vision = model.vision && u.Vision
 			bound := u
 			bound.Model = model.id
 			bound.ExposeAs = model.id

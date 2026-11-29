@@ -120,11 +120,13 @@ func isUsageCredentialMissingText(message string) bool {
 // classifyUsageOutcome 按 outcome 优先，其次按 failures 文本判定——
 // 上游错误一旦折成字符串，就只能靠文本区分是谁的错。
 func classifyUsageOutcome(result usageProviderResult) usageOutcome {
-	if result.outcome != usageOutcomeData {
-		return result.outcome
-	}
+	// 有可用数据（例如 Mistral 租户 whoami 已返回套餐与域名修复提示）时优先按 data 呈现，
+	// 避免被单段 401 整包吞掉诊断信息。
 	if len(result.Windows) > 0 || result.Plan != nil || len(result.Sections) > 0 || result.Reset != nil {
 		return usageOutcomeData
+	}
+	if result.outcome != usageOutcomeData {
+		return result.outcome
 	}
 	if len(result.Failures) == 0 {
 		return usageOutcomeData
@@ -218,7 +220,7 @@ func (r *Router) mistralUsageCandidate() (Candidate, bool) {
 // zcode 路由都没配的网关就永远读不到额度——哪怕数据库里躺着新鲜凭据。
 func (r *Router) zcodeUsageCredential(ctx context.Context) (string, string) {
 	for _, channel := range []string{ZcodeChannelBigmodel, ZcodeChannelZai} {
-		key := r.resolveCandidateAPIKey(ctx, Candidate{ZcodeTokenFile: true, ZcodeChannel: channel})
+		key := r.resolveExactZcodeAPIKey(ctx, channel)
 		if key != "" {
 			return channel, key
 		}
@@ -540,7 +542,7 @@ func (r *Router) readZcodeUsage(ctx context.Context, window zcodeUsageWindow, in
 		result.Plan = zcodePlanFromSubscription(raw, result.Sections["auto_renew"])
 	}
 	if includeReset {
-		result.Reset = r.zcodeUsageReset(ctx, channel, result)
+		result.Reset = r.zcodeUsageReset(ctx, channel, &result)
 	}
 	if len(result.Sections) == 0 {
 		result.Sections = nil
@@ -613,7 +615,7 @@ func zcodePlanFromSubscription(subscription, autoRenew json.RawMessage) *usagePl
 }
 
 // zcodeUsageReset 读重置卡库存。失败只进 failures，不改变状态码。
-func (r *Router) zcodeUsageReset(ctx context.Context, channel string, result usageProviderResult) *usageResetInventory {
+func (r *Router) zcodeUsageReset(ctx context.Context, channel string, result *usageProviderResult) *usageResetInventory {
 	credential, err := r.zcodeResetCredential(ctx, channel)
 	if err != nil {
 		result.Failures = append(result.Failures, "reset: "+err.Error())

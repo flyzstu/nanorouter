@@ -384,6 +384,12 @@ func chatMessageBlocks(role string, message map[string]any) ([]any, error) {
 				if text != "" {
 					blocks = append(blocks, map[string]any{"type": "text", "text": text})
 				}
+			case "thinking":
+				// 混合路由下下游经 /v1/chat/completions 回放的无签名思考块，
+				// 与 reasoning_content 一样跳过即可，避免整轮 400 中止。
+				if role != "assistant" {
+					return nil, fmt.Errorf("content part type %q cannot be adapted to Anthropic Messages", part["type"])
+				}
 			default:
 				return nil, fmt.Errorf("content part type %q cannot be adapted to Anthropic Messages", part["type"])
 			}
@@ -809,6 +815,7 @@ func (t *messagesStreamTranslator) complete() {
 		t.finish = "stop"
 	}
 	if t.toResponses {
+		t.state.finish = t.finish
 		t.state.complete(t.usage)
 		return
 	}
@@ -868,7 +875,7 @@ func (r *Router) streamMessagesAsChat(w http.ResponseWriter, resp *http.Response
 	defer releaseSSEReader(reader)
 	event := ""
 	for {
-		line, err := reader.ReadBytes('\n')
+		line, err := readSSELine(reader, maxUpstreamResponseBody)
 		trimmed := bytes.TrimSpace(line)
 		switch {
 		case bytes.HasPrefix(trimmed, []byte("event:")):

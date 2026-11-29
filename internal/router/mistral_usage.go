@@ -150,10 +150,12 @@ func (c *usageReaderCache) finish(key string, call *usageCall, data json.RawMess
 	c.mu.Lock()
 	// 失败不覆盖最后一份好数据，并把旧值随错误一起交出：调用方宁可渲染
 	// 过期数字并在 failures 里说明，也不要一张空卡。
-	if err != nil {
+	if err != nil && !isUsageAuthError(err) {
 		if entry, ok := c.entries[key]; ok && len(entry.data) > 0 && c.now().Sub(entry.fetchedAt) < mistralUsageStaleTTL {
 			c.entries[key] = usageSnapshot{data: entry.data, fetchedAt: entry.fetchedAt, err: err}
-			delete(c.inflight, key)
+			if current, ok := c.inflight[key]; ok && current == call {
+				delete(c.inflight, key)
+			}
 			c.mu.Unlock()
 			call.data, call.err = entry.data, err
 			close(call.done)

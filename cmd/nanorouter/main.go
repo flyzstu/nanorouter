@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"os/signal"
@@ -32,8 +33,7 @@ func newRootCommand() *cobra.Command {
 		Version: version,
 		Args:    cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			runServer(configPath, debug)
-			return nil
+			return runServer(configPath, debug)
 		},
 		SilenceUsage:  true,
 		SilenceErrors: true,
@@ -54,18 +54,18 @@ func newLoginCommand() *cobra.Command {
 credential under ~/.nanorouter/ for gateway candidates to read back.`,
 	}
 	login.AddCommand(newLoginZcodeCommand())
-	login.AddCommand(newLoginGoogleCommand())
 	login.AddCommand(newLoginMistralCommand())
 	return login
 }
 
 func main() {
 	if err := newRootCommand().Execute(); err != nil {
+		_, _ = fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
 
-func runServer(configPath string, debug bool) {
+func runServer(configPath string, debug bool) error {
 	cfg, err := router.LoadConfig(configPath)
 	if err != nil {
 		logger, _ := zap.NewProduction()
@@ -92,6 +92,16 @@ func runServer(configPath string, debug bool) {
 		logger.Fatal(message("open database failed", "打开数据库失败"), zap.Error(err))
 	}
 	defer db.Close()
+	if cfg.Database.SQLDriver() == "sqlite3" {
+		// SQLite 单写者限制：串行化连接并开启 WAL + busy_timeout，避免并发写入撞 SQLITE_BUSY。
+		db.SetMaxOpenConns(1)
+		if _, err := db.Exec(`PRAGMA journal_mode=WAL`); err != nil {
+			logger.Warn(message("enable sqlite WAL failed", "开启 SQLite WAL 失败"), zap.Error(err))
+		}
+		if _, err := db.Exec(`PRAGMA busy_timeout=5000`); err != nil {
+			logger.Warn(message("set sqlite busy_timeout failed", "设置 SQLite busy_timeout 失败"), zap.Error(err))
+		}
+	}
 	if err := router.Migrate(context.Background(), db); err != nil {
 		logger.Fatal(message("migrate database failed", "迁移数据库失败"), zap.Error(err))
 	}
@@ -108,9 +118,11 @@ func runServer(configPath string, debug bool) {
 	go func() { runErr <- server.ListenAndServe() }()
 	shutdownSignal, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
+	var serveErr error
 	select {
 	case err := <-runErr:
 		if !errors.Is(err, http.ErrServerClosed) {
+			serveErr = err
 			logger.Error(message("server stopped unexpectedly", "服务器意外停止"), zap.Error(err))
 		}
 	case <-shutdownSignal.Done():
@@ -125,6 +137,7 @@ func runServer(configPath string, debug bool) {
 		logger.Error(message("ledger flush failed", "账本排空失败"), zap.Error(err))
 	}
 	cancelLedger()
+	return serveErr
 }
 
 func newLogger(levelName, format string, color, debug bool) (*zap.Logger, error) {

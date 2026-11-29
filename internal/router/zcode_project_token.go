@@ -21,6 +21,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -111,6 +112,9 @@ type zcodePATCache struct {
 	// sessions 按 [origin, family] 记住签发用的登录 token 与代次：token
 	// 变化意味着重新登录，同 scope 的旧 PAT 不得再用。
 	sessions map[string]zcodePATSession
+	// rejected 记录被上游 401/403 拒过的 PAT 指纹，避免冷启动或持久化快路径
+	// 在 PATExpiresAt 尚未临期前反复交出同一把失效 PAT。
+	rejected map[string]time.Time
 	now      func() time.Time
 }
 
@@ -124,6 +128,7 @@ func newZcodePATCache() *zcodePATCache {
 	return &zcodePATCache{
 		entries:  map[string]*zcodePATEntry{},
 		sessions: map[string]zcodePATSession{},
+		rejected: map[string]time.Time{},
 		now:      time.Now,
 	}
 }
@@ -138,12 +143,29 @@ func zcodePATScopeKey(origin, family, accountID string, loc zcodePATLocation, ge
 // rejectedFingerprint 只废弃匹配的那一代 PAT（迟到的 401 不得废新凭据）。
 // 返回的 expiresAt 供调用方落盘，下次重启不必重走签发。
 func (c *zcodePATCache) resolve(ctx context.Context, client *http.Client, origin, family, loginToken, accountID string, loc zcodePATLocation, rejectedFingerprint string) (string, time.Time, error) {
+	return c.resolveWithIssuer(ctx, client, origin, family, loginToken, accountID, loc, rejectedFingerprint, nil)
+}
+
+// resolveWithIssuer 与 resolve 同构，额外允许在单飞协程内把 sessionToken 换成
+// 真正的签发登录 token（例如 zai 的 OAuth token → 业务 JWT），避免并发刷新
+// 在单飞外各自登录产生不同 JWT 导致惊群与 entries 泄漏。
+func (c *zcodePATCache) resolveWithIssuer(ctx context.Context, client *http.Client, origin, family, sessionToken, accountID string, loc zcodePATLocation, rejectedFingerprint string, exchange func(context.Context) (string, error)) (string, time.Time, error) {
 	sessionKey := origin + "\x1f" + family
 	c.mu.Lock()
 	session, ok := c.sessions[sessionKey]
-	if !ok || session.token != loginToken {
+	if !ok || session.token != sessionToken {
+		if ok && session.generation != "" {
+			// 登录代次切换时回收旧代次缓存项，避免 entries 只增不减。
+			oldPrefix := origin + "\x1f" + family + "\x1f"
+			oldSuffix := "\x1f" + session.generation
+			for k := range c.entries {
+				if strings.HasPrefix(k, oldPrefix) && strings.HasSuffix(k, oldSuffix) {
+					delete(c.entries, k)
+				}
+			}
+		}
 		session.count++
-		session = zcodePATSession{token: loginToken, generation: fmt.Sprintf("g%d", session.count)}
+		session = zcodePATSession{token: sessionToken, generation: fmt.Sprintf("g%d", session.count), count: session.count}
 		c.sessions[sessionKey] = session
 	}
 	key := zcodePATScopeKey(origin, family, accountID, loc, session.generation)
@@ -176,7 +198,19 @@ func (c *zcodePATCache) resolve(ctx context.Context, client *http.Client, origin
 	c.mu.Unlock()
 
 	go func() {
-		token, expiresAt, err := zcodeIssuePAT(ctx, client, origin, loginToken, loc)
+		// 单飞签发脱离首个调用方的取消信号，避免单个客户端断开拖垮所有等待中的并发请求。
+		issueCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), zcodePATTimeout*2)
+		defer cancel()
+		loginToken := sessionToken
+		var err error
+		if exchange != nil {
+			loginToken, err = exchange(issueCtx)
+		}
+		var token string
+		var expiresAt time.Time
+		if err == nil {
+			token, expiresAt, err = zcodeIssuePAT(issueCtx, client, origin, loginToken, loc)
+		}
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		if c.entries[key] != entry {
@@ -190,6 +224,7 @@ func (c *zcodePATCache) resolve(ctx context.Context, client *http.Client, origin
 			jitter := time.Duration(rand.Int64N(int64(zcodePATRefreshJitter)))
 			entry.refreshAt = expiresAt.Add(-zcodePATRefreshLead - jitter)
 			entry.fingerprint = zcodePATFingerprint(token)
+			delete(c.rejected, entry.fingerprint)
 			call.token, call.expiresAt = token, expiresAt
 		} else {
 			// 临时故障且旧 PAT 仍有效：降级复用，下次刷新推迟 5s。
@@ -214,7 +249,7 @@ func (c *zcodePATCache) resolve(ctx context.Context, client *http.Client, origin
 	}
 }
 
-// noteRejected 供上游 401 回调：只废弃指纹命中的那一代。
+// noteRejected 供上游 401 回调：只废弃指纹命中的那一代，并记下被拒指纹屏蔽持久化快路径。
 func (c *zcodePATCache) noteRejected(token string) {
 	if token == "" {
 		return
@@ -222,11 +257,41 @@ func (c *zcodePATCache) noteRejected(token string) {
 	fingerprint := zcodePATFingerprint(token)
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	now := c.now()
+	if c.rejected == nil {
+		c.rejected = map[string]time.Time{}
+	}
+	c.rejected[fingerprint] = now
+	if len(c.rejected) > 64 {
+		for fp, at := range c.rejected {
+			if now.Sub(at) > time.Hour {
+				delete(c.rejected, fp)
+			}
+		}
+	}
 	for _, entry := range c.entries {
 		if entry.fingerprint == fingerprint {
 			entry.token = ""
 		}
 	}
+}
+
+func (c *zcodePATCache) isRejected(token string) bool {
+	if token == "" {
+		return false
+	}
+	fingerprint := zcodePATFingerprint(token)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	at, ok := c.rejected[fingerprint]
+	if !ok {
+		return false
+	}
+	if c.now().Sub(at) > time.Hour {
+		delete(c.rejected, fingerprint)
+		return false
+	}
+	return true
 }
 
 // zcodePATFingerprint 是 SHA-256 hex，仅用于比较哪一代被拒绝，
@@ -486,15 +551,17 @@ func (r *Router) patForStoredCredential(ctx context.Context, c ZcodeCredential) 
 	origin := zcodeBizOrigin(channel)
 	loc := zcodePATLocationFromCredential(c)
 	accountID := zcodePATAccountID(c)
-	if token, ok := r.zcodePATCache().cached(origin, channel, accountID, loc); ok {
+	cache := r.zcodePATCache()
+	if token, ok := cache.cached(origin, channel, accountID, loc); ok {
 		return token
 	}
-	if c.APIKey != "" && time.Now().Before(c.PATExpiresAt.Add(-zcodePATRefreshLead-zcodePATRefreshJitter)) {
+	rejected := cache.isRejected(c.APIKey)
+	if !rejected && c.APIKey != "" && time.Now().Before(c.PATExpiresAt.Add(-zcodePATRefreshLead-zcodePATRefreshJitter)) {
 		return c.APIKey
 	}
 	token, expiresAt, err := r.issuePATForCredential(ctx, c, origin, loc, accountID)
 	if err != nil {
-		if c.APIKey != "" && time.Now().Before(c.PATExpiresAt) {
+		if !rejected && c.APIKey != "" && time.Now().Before(c.PATExpiresAt) {
 			return c.APIKey
 		}
 		return ""
@@ -507,17 +574,15 @@ func (r *Router) patForStoredCredential(ctx context.Context, c ZcodeCredential) 
 	return token
 }
 
-// issuePATForCredential 用存的 OAuth token 换新 PAT：zai 先换业务 JWT。
+// issuePATForCredential 用存的 OAuth token 换新 PAT：zai 先在单飞内换业务 JWT。
 func (r *Router) issuePATForCredential(ctx context.Context, c ZcodeCredential, origin string, loc zcodePATLocation, accountID string) (string, time.Time, error) {
-	loginToken := c.OAuthToken
+	var exchange func(context.Context) (string, error)
 	if c.Channel == ZcodeChannelZai {
-		business, err := zcodeZaiBusinessLogin(ctx, r.client, c.OAuthToken)
-		if err != nil {
-			return "", time.Time{}, err
+		exchange = func(issueCtx context.Context) (string, error) {
+			return zcodeZaiBusinessLogin(issueCtx, r.client, c.OAuthToken)
 		}
-		loginToken = business
 	}
-	return r.zcodePATCache().resolve(ctx, r.client, origin, c.Channel, loginToken, accountID, loc, "")
+	return r.zcodePATCache().resolveWithIssuer(ctx, r.client, origin, c.Channel, c.OAuthToken, accountID, loc, "", exchange)
 }
 
 // noteZcodePATRejected 供上游 401/403 回调：只废弃指纹命中的那一代 PAT，
@@ -557,52 +622,56 @@ func parseZcodeFilePATRecord(value any) zcodeFilePATRecord {
 }
 
 // patForFileRecord 是凭据文件（login zcode 写入的分组文件）的请求路径入口。
-// 找到分组记录后走与 DB 行相同的续期逻辑，续好写回文件。
-func (r *Router) patForFileRecord(ctx context.Context, channel string) string {
+// 找到分组记录后走与 DB 行相同的续期逻辑，续好写回文件；allowFallback=false 时
+// 仅按精确渠道回退，避免用量查询把另一渠道的凭据错发给对端域名。
+func (r *Router) patForFileRecord(ctx context.Context, channel string, allowFallback bool) string {
 	if channel != ZcodeChannelZai {
 		channel = ZcodeChannelBigmodel
 	}
+	fallbackKey := func() string {
+		if allowFallback {
+			return zcodeTokenFileKey(channel)
+		}
+		return zcodeTokenFileKeyExact(channel)
+	}
 	path := ZcodeTokenStorePath()
 	if path == "" {
-		return zcodeTokenFileKey(channel)
+		return fallbackKey()
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return zcodeTokenFileKey(channel)
+		return fallbackKey()
 	}
 	var document map[string]any
 	if json.Unmarshal(raw, &document) != nil || document == nil {
-		return zcodeTokenFileKey(channel)
+		return fallbackKey()
 	}
 	rec := parseZcodeFilePATRecord(document[channel])
 	if rec.Location.APIKeyID == "" || rec.OAuthToken == "" {
-		return zcodeTokenFileKey(channel)
+		return fallbackKey()
 	}
 	origin := zcodeBizOrigin(channel)
 	accountID := channel
 	if user, _ := document[channel].(map[string]any)["user"].(string); user != "" {
 		accountID = user
 	}
-	if token, ok := r.zcodePATCache().cached(origin, channel, accountID, rec.Location); ok {
+	cache := r.zcodePATCache()
+	if token, ok := cache.cached(origin, channel, accountID, rec.Location); ok {
 		return token
 	}
-	if rec.Key != "" && time.Now().Before(rec.PATExpiresAt.Add(-zcodePATRefreshLead-zcodePATRefreshJitter)) {
+	rejected := cache.isRejected(rec.Key)
+	if !rejected && rec.Key != "" && time.Now().Before(rec.PATExpiresAt.Add(-zcodePATRefreshLead-zcodePATRefreshJitter)) {
 		return rec.Key
 	}
-	loginToken := rec.OAuthToken
+	var exchange func(context.Context) (string, error)
 	if channel == ZcodeChannelZai {
-		business, err := zcodeZaiBusinessLogin(ctx, r.client, rec.OAuthToken)
-		if err != nil {
-			if rec.Key != "" && time.Now().Before(rec.PATExpiresAt) {
-				return rec.Key
-			}
-			return ""
+		exchange = func(issueCtx context.Context) (string, error) {
+			return zcodeZaiBusinessLogin(issueCtx, r.client, rec.OAuthToken)
 		}
-		loginToken = business
 	}
-	token, expiresAt, err := r.zcodePATCache().resolve(ctx, r.client, origin, channel, loginToken, accountID, rec.Location, "")
+	token, expiresAt, err := cache.resolveWithIssuer(ctx, r.client, origin, channel, rec.OAuthToken, accountID, rec.Location, "", exchange)
 	if err != nil {
-		if rec.Key != "" && time.Now().Before(rec.PATExpiresAt) {
+		if !rejected && rec.Key != "" && time.Now().Before(rec.PATExpiresAt) {
 			return rec.Key
 		}
 		return ""
@@ -613,9 +682,13 @@ func (r *Router) patForFileRecord(ctx context.Context, channel string) string {
 	return token
 }
 
-// rewriteZcodeFilePAT 把续好的 PAT 写回凭据文件分组记录；写坏不影响
-// 本次请求（内存里已有新 token），下次续期再写。
+var zcodeFileWriteMu sync.Mutex
+
+// rewriteZcodeFilePAT 把续好的 PAT 写回凭据文件分组记录；加锁并使用唯一临时文件
+// 防止并发续期相互截断损坏凭据文件。
 func rewriteZcodeFilePAT(path, channel, token string, expiresAt time.Time) {
+	zcodeFileWriteMu.Lock()
+	defer zcodeFileWriteMu.Unlock()
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return
@@ -635,12 +708,29 @@ func rewriteZcodeFilePAT(path, channel, token string, expiresAt time.Time) {
 	if err != nil {
 		return
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, encoded, 0o600); err != nil {
+	tmpFile, err := os.CreateTemp(filepath.Dir(path), ".zcode_token-*.tmp")
+	if err != nil {
 		return
 	}
-	_ = os.Chmod(tmp, 0o600)
-	_ = os.Rename(tmp, path)
+	tmp := tmpFile.Name()
+	if _, err := tmpFile.Write(encoded); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmp)
+		return
+	}
+	if err := tmpFile.Chmod(0o600); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmp)
+		return
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return
+	}
 	zcodeTokenCache.Lock()
 	zcodeTokenCache.value = nil
 	zcodeTokenCache.Unlock()

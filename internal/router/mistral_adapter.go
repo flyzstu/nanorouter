@@ -292,7 +292,10 @@ func (a *mistralSSEAdapter) Read(p []byte) (int, error) {
 }
 
 func (a *mistralSSEAdapter) Close() error {
-	releaseSSEReader(a.reader)
+	if a.reader != nil {
+		releaseSSEReader(a.reader)
+		a.reader = nil
+	}
 	if closer, ok := a.source.(io.Closer); ok {
 		return closer.Close()
 	}
@@ -311,7 +314,7 @@ func (a *mistralSSEAdapter) Usage() Usage {
 }
 
 func (a *mistralSSEAdapter) fill() {
-	line, err := a.reader.ReadBytes('\n')
+	line, err := readSSELine(a.reader, maxUpstreamResponseBody)
 	if len(line) > 0 {
 		trimmed := bytes.TrimSpace(line)
 		if bytes.HasPrefix(trimmed, []byte("data:")) {

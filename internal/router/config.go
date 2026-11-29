@@ -492,13 +492,6 @@ type Candidate struct {
 	// 客户端的 ~/.zcode_coding_plan_token.json（只读）。凭据文件的分组
 	// 键取 zcode_channel。
 	ZcodeTokenFile bool `yaml:"zcode_token_file"`
-	// GoogleAntigravity 声明上游是 Google Antigravity（Cloud Code Assist API）。
-	// 此类候选使用 OAuth token 访问 Google API，需要配合 google_token_file 使用。
-	GoogleAntigravity bool `yaml:"google_antigravity"`
-	// GoogleTokenFile 允许从凭据文件读取 Google OAuth token：
-	// 默认 ~/.nanorouter/google_token.json（login google 写入）。
-	// 仅对 GoogleAntigravity 候选有意义。
-	GoogleTokenFile bool `yaml:"google_token_file"`
 	// MistralTokenFile 允许从凭据文件读取 Mistral 平台 API key：
 	// 默认 ~/.nanorouter/mistral_token.json（login mistral 写入）。
 	// 凭据是普通 API key，无需本地刷新。
@@ -588,11 +581,8 @@ func (u Candidate) validate(global RetryConfig) error {
 	if (u.SimulateZcode || u.ZcodeTokenFile || u.ZcodeChannel != "" || u.AnthropicMessagesPath != "") && !u.Anthropic {
 		return fmt.Errorf("anthropic must be enabled for anthropic_messages_path / simulate_zcode / zcode_channel / zcode_token_file")
 	}
-	if u.GoogleTokenFile && !u.GoogleAntigravity {
-		return fmt.Errorf("google_token_file requires google_antigravity to be enabled")
-	}
-	if u.MistralCompat && (u.Anthropic || u.GoogleAntigravity) {
-		return fmt.Errorf("mistral_compat targets native Chat Completions upstreams and conflicts with anthropic / google_antigravity")
+	if u.MistralCompat && u.Anthropic {
+		return fmt.Errorf("mistral_compat targets native Chat Completions upstreams and conflicts with anthropic")
 	}
 	if u.MistralCompat && u.Responses {
 		return fmt.Errorf("mistral_compat normalizes Chat Completions responses; use responses_via_chat_completions instead of responses: true")
@@ -603,8 +593,8 @@ func (u Candidate) validate(global RetryConfig) error {
 	if u.VibeCatalog && strings.TrimSpace(u.BaseURL) == "" {
 		return fmt.Errorf("vibe_catalog requires base_url")
 	}
-	if u.VibeCatalog && (u.Anthropic || u.GoogleAntigravity) {
-		return fmt.Errorf("vibe_catalog reads the Mistral model catalog and conflicts with anthropic / google_antigravity")
+	if u.VibeCatalog && u.Anthropic {
+		return fmt.Errorf("vibe_catalog reads the Mistral model catalog and conflicts with anthropic")
 	}
 	if u.VibeCatalog && u.LlamaServer {
 		return fmt.Errorf("vibe_catalog reads the Mistral model catalog; llama_server upstreams do not serve it")
