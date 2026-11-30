@@ -1334,6 +1334,9 @@ func (r *Router) handleUpstreamFailure(w http.ResponseWriter, resp *http.Respons
 			// 重签，无需等整轮设备码登录（后者仍并行触发兜底）。
 			r.noteZcodePATRejected(a.credential)
 			r.maybeTriggerZcodeRelogin(a.u, "upstream rejected the credential")
+			// qwen 候选：a.credential 是只读窥视值，可能与实际发出的
+			// 刷新后 token 不同代，传空串无条件清缓存让下一请求重读自愈。
+			r.noteQwenCredentialRejected(a.u, "")
 		}
 		upstreamError := r.copyErrorResponse(w, resp, a.u, a.endpoint)
 		a.cancelAttempt()
@@ -1691,6 +1694,29 @@ func (r *Router) do(ctx context.Context, u Candidate, endpoint string, streamed 
 	if u.LlamaServer && !strings.HasSuffix(strings.ToLower(base), "/v1") {
 		base += "/v1"
 	}
+	// Qwen 免费线：base 由凭据 resource_url 动态决定，显式 base_url 静态
+	// 覆盖。credential 参数可能是 prepareAttempt 的只读窥视值（会过期），
+	// 文件鉴权一律走带刷新的编排，只有 env key 能绕过。
+	var qwenCreds *qwenOAuthCreds
+	if u.QwenOAuth {
+		if resolveAPIKey(u.APIKeyEnv) == "" {
+			creds, err := r.qwenOAuthCredentials(ctx)
+			if err != nil {
+				return nil, fmt.Errorf("get qwen oauth token: %w", err)
+			}
+			qwenCreds = creds
+		}
+		if base == "" {
+			resourceURL := ""
+			if qwenCreds != nil {
+				resourceURL = qwenCreds.ResourceURL
+			}
+			base = qwenOAuthBaseURL(resourceURL)
+		}
+	}
+	if u.QwenSubscription && base == "" {
+		base = qwenSubBaseURL
+	}
 	path := strings.ReplaceAll(endpoint, "_", "/")
 	if endpoint == "chat_completions" && u.ChatCompletionsPath != "" {
 		path = strings.TrimLeft(u.ChatCompletionsPath, "/")
@@ -1756,6 +1782,45 @@ func (r *Router) do(ctx context.Context, u Candidate, endpoint string, streamed 
 				req.Header.Set(name, value)
 			}
 		}
+	} else if u.QwenOAuth {
+		key := resolveAPIKey(u.APIKeyEnv)
+		if key == "" && qwenCreds != nil {
+			key = qwenCreds.AccessToken
+		}
+		if key != "" {
+			req.Header.Set("Authorization", "Bearer "+key)
+		}
+		// 免费线指纹（dashscope.ts buildHeaders 逐字）：UA 双头 + 缓存
+		// 开关 + 鉴权类型。显式 user_agent 覆盖 User-Agent，
+		// X-DashScope-UserAgent 保持合同值。
+		ua := qwenUserAgent()
+		if u.UserAgent != "" {
+			ua = u.UserAgent
+		}
+		req.Header.Set("User-Agent", ua)
+		req.Header.Set("X-DashScope-UserAgent", qwenUserAgent())
+		req.Header.Set("X-DashScope-CacheControl", "enable")
+		req.Header.Set("X-DashScope-AuthType", "qwen-oauth")
+	} else if u.QwenSubscription {
+		token := resolveAPIKey(u.APIKeyEnv)
+		if token == "" {
+			fresh, err := r.qwenSubscriptionToken(ctx)
+			if err != nil {
+				return nil, fmt.Errorf("get qwen subscription token: %w", err)
+			}
+			token = fresh
+		}
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		// 订阅线推理带 Bearer + QwenCode UA（core 主线 default.ts
+		// buildHeaders 形状，仅 UA 一个指纹头；harness 仅 Bearer 的
+		// 分歧见 QWEN.md）。显式 user_agent 覆盖。
+		subUA := qwenUserAgent()
+		if u.UserAgent != "" {
+			subUA = u.UserAgent
+		}
+		req.Header.Set("User-Agent", subUA)
 	} else if u.MistralTokenFile {
 		// Mistral Vibe 凭据：标准 OpenAI 兼容 Bearer，key 来自凭据文件
 		// （login mistral 写入）。与 credential 主链一致：env 命中优先，

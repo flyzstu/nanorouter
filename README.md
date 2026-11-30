@@ -8,7 +8,7 @@
 - `POST /v1/responses`（包括 SSE 原样透传）
 - `POST /v1/messages`（Anthropic Messages 透传，含无 `/v1` 兼容形式）
 - `GET /v1/models`（`name` 发布人类可读显示名，`metadata` 发布 `context_length`、`supported_reasoning_levels`、`messages: true`（整条路由都是 Anthropic 候选时）与 `input_modalities`（路由里有候选声明 `vision` 时））
-- `nanorouter login zcode`：ZCode Coding Plan 设备码登录子命令（`login` 命令组按供应商拆分，后续可扩展 `login openai` 等）
+- `nanorouter login zcode`：ZCode Coding Plan 设备码登录子命令（`login` 命令组按供应商拆分，另有 `login mistral` / `login qwen`）
 - 每个上游的加权轮转、429/错误冷却与请求内指数退避重试
 - SQLite 调用账本、Prometheus `/metrics`
 - Chat Completions 与 Responses 的非流式/流式 `usage` 采集
@@ -319,6 +319,40 @@ Mistral 的请求校验是 `extra_forbidden`，历史里带 `reasoning_content`�
 凭据解析顺序：`MISTRAL_API_KEY` 环境变量 → 凭据文件（5 秒进程内缓存）。key
 不会自动刷新，失效后重新 `login mistral` 即可；headless 机器加 `--no-browser`
 复制 URL 授权。流程细节见 [MISTRAL_VIBE.md](MISTRAL_VIBE.md)。
+
+## Qwen 上游（免费 OAuth 线 + 订阅线）
+
+网关支持 Qwen 的两条鉴权线，移植自 qwen-code CLI 0.29.1：`nanorouter login qwen`
+（默认免费 OAuth 线，chat.qwen.ai 设备码 + PKCE）与 `nanorouter login qwen
+--line subscription`（订阅线，auth.qwen.ai 设备码）。凭据写入
+`~/.nanorouter/qwen_oauth_creds.json` / `qwen_subscription_credentials.json`
+（0600，原子写入）；未登录时只读回退官方 qwen CLI 的凭据（`~/.qwen/`），
+本机已登录官方 CLI 可直接用。两条线都是 OpenAI 兼容 Chat Completions：
+
+```yaml
+routes:
+  qwen-free:
+    candidates:
+      - id: qwen-oauth-coder
+        qwen_oauth: true
+        model: coder-model
+        expose_as: qwen-coder
+  qwen-subscription:
+    candidates:
+      - id: qwen-sub-qwen4-max
+        qwen_subscription: true
+        model: qwen4-max
+        expose_as: qwen4-max
+        context_length: 1000000
+```
+
+`base_url` 两条线都可省略：免费线由凭据 `resource_url` 动态决定（缺省
+DashScope 兼容端点），订阅线缺省 `https://api.qwen.ai/compatible-mode/v1`。
+免费线推理带 `QwenCode/0.29.1` UA 与 `X-DashScope-*` 指纹头；订阅线带
+Bearer + QwenCode UA（core 主线形状）。
+自有凭据提前 30s 自动刷新（单飞锁）；**官方源永不刷新**——订阅线
+refresh_token 每次刷新必轮换，替官方刷新会把官方 CLI 静默登出。
+完整示例见 `config.example.qwen.yaml`，流程与合同细节见 [QWEN.md](QWEN.md)。
 
 ## OpenCode Go 上游
 

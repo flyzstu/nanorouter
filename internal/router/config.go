@@ -510,6 +510,17 @@ type Candidate struct {
 	// 换成目录里的规范 id。目录拉取失败保持上一次成功结果，配置里已有的
 	// 路由名与 expose_as 永远优先。
 	VibeCatalog bool `yaml:"vibe_catalog"`
+	// QwenOAuth 声明上游是 Qwen 免费 OAuth 线（DashScope 兼容端点）。
+	// 凭据优先 ~/.nanorouter/qwen_oauth_creds.json（login qwen 写入），
+	// 未登录时只读回退官方 ~/.qwen/oauth_creds.json。base_url 可省略：
+	// 由凭据 resource_url 动态决定（补 https:// 与 /v1），显式配置静态覆盖。
+	QwenOAuth bool `yaml:"qwen_oauth"`
+	// QwenSubscription 声明上游是 Qwen 订阅线（api.qwen.ai 兼容端点）。
+	// 凭据优先 ~/.nanorouter/qwen_subscription_credentials.json
+	// （login qwen --line subscription 写入），未登录时只读回退官方
+	// ~/.qwen/subscription_credentials.json。推理仅带 Bearer，base_url
+	// 可省略（默认 https://api.qwen.ai/compatible-mode/v1）。
+	QwenSubscription bool `yaml:"qwen_subscription"`
 	// ContextLength 声明该模型可用的上下文窗口（tokens），经 /v1/models 的
 	// metadata.context_length 发布；0 表示不声明。vibe_catalog 拉到的模型
 	// 用目录里的 max_context_length，无需配置本项。
@@ -605,6 +616,20 @@ func (u Candidate) validate(global RetryConfig) error {
 	if u.VibeCatalog && u.APIKeyEnv == "" && !u.MistralTokenFile {
 		return fmt.Errorf("vibe_catalog requires a Mistral credential: set api_key_env or mistral_token_file")
 	}
+	if u.QwenOAuth && u.QwenSubscription {
+		return fmt.Errorf("qwen_oauth and qwen_subscription are mutually exclusive")
+	}
+	if u.QwenOAuth || u.QwenSubscription {
+		if u.Anthropic {
+			return fmt.Errorf("qwen upstreams speak OpenAI Chat Completions and conflict with anthropic")
+		}
+		if u.Responses {
+			return fmt.Errorf("qwen upstreams serve no /v1/responses; use responses_via_chat_completions instead of responses: true")
+		}
+		if u.VibeCatalog || u.LlamaServer || u.SimulateOpenCode || u.MistralCompat {
+			return fmt.Errorf("vibe_catalog / llama_server / simulate_opencode / mistral_compat do not apply to qwen candidates")
+		}
+	}
 	if u.Anthropic {
 		if u.Responses {
 			return fmt.Errorf("anthropic candidates serve Messages natively; responses: true does not apply")
@@ -677,8 +702,10 @@ func LoadConfig(path string) (Config, error) {
 			return c, fmt.Errorf("route %q has no candidates", name)
 		}
 		for _, u := range r.Candidates {
-			// vibe_catalog 候选的 model 由目录解析结果填充，可以为空。
-			if u.ID == "" || u.BaseURL == "" || (u.Model == "" && !u.VibeCatalog) {
+			// vibe_catalog 候选的 model 由目录解析结果填充，可以为空；
+			// qwen 候选的 base_url 可省略（免费线由凭据 resource_url 动态
+			// 决定，订阅线取默认常量）。
+			if u.ID == "" || (u.BaseURL == "" && !u.QwenOAuth && !u.QwenSubscription) || (u.Model == "" && !u.VibeCatalog) {
 				return c, fmt.Errorf("route %q has an incomplete candidate", name)
 			}
 			if err := u.validate(c.Retry); err != nil {

@@ -169,6 +169,10 @@ Nous Research 为例，网关请求其 `/v1/chat/completions`，`/v1/responses` 
 生产部署模板可以包含候选但保持 `enabled: false`，直到对应 Secret 存在并完成小流量验证。
 这样配置发布不会因为缺少某一个可选供应商的密钥而影响现有候选。
 
+`base_url` 必填有一个例外：`qwen_oauth` / `qwen_subscription` 候选可省略——
+免费线端点由凭据 `resource_url` 动态决定（缺省 DashScope 兼容端点），订阅线
+取固定合同常量；显式 `base_url` 静态覆盖动态值。
+
 ## 协议边界与能力声明
 
 网关公开三个生成入口：`/v1/chat/completions`、`/v1/responses` 和 `/v1/messages`。上游实际调用由候选能力决定：
@@ -249,6 +253,39 @@ SSE 首字节发给下游后不能再安全换模型：会重复文字，或破�
 `ZCODE_CREDENTIAL_SECRET` 要填**种子串本身**，不是它的 SHA-256——那道哈希由 `deriveZcodeCipherKey` 内部再算一次。填成哈希会让每条记录解密失败，而 `decryptZcodeCredentialValue` 对失败只返回 false，坏条目按设计被跳过：整份文件于是静默降级为空凭据，上游只回一句 `SERVICE_AUTHENTICATION_INVALID`，本地毫无线索。这是实测踩过的坑，故在此写明。
 
 **单实例边界不变。** Anthropic 候选的熔断、并发、重试预算、全局背压与其他候选共享同一套机制与状态；`/v1/messages` 端点的错误方言随端点切换（Anthropic 信封），鉴权中间件按路径后缀选方言。探测（Prober）对 Anthropic 候选发 Messages 形状的极简 Ping，有效性判定与 OpenAI 侧同语义（拦截 200 伪成功与空内容）。
+
+## Qwen（免费 OAuth 线 + 订阅线）
+
+Qwen 上游移植自 qwen-code CLI 主线 0.29.1 的两条鉴权线，端点、client_id、
+scope 与指纹头是上游合同（常量集中在 `qwen.go`，勿本地改名）。两条线都说
+OpenAI 兼容 Chat Completions，无协议转换层；候选开关 `qwen_oauth` /
+`qwen_subscription` 互斥，且与 anthropic / responses /
+vibe_catalog / llama_server / simulate_opencode / mistral_compat 冲突。
+
+**动态 base_url。** 免费线推理端点由凭据 `resource_url` 决定（无协议补
+`https://`，不以 `/v1` 结尾追加 `/v1`，缺省 DashScope 兼容端点），落点在
+`do()` 构造请求之前；刷新可能换端点，缓存必须 token+base 同存同取。显式
+`base_url` 静态覆盖。订阅线端点固定 `api.qwen.ai/compatible-mode/v1`。
+
+**凭据三源、官方只读。** 解析顺序 env → 自有文件（login qwen 写，0600）→
+官方 CLI 文件（`~/.qwen/`，只读）。**官方源永不刷新**：订阅线 refresh_token
+每次刷新必轮换，拿官方 refresh_token 去刷会让官方 CLI 遇 invalid_grant
+自删凭据（静默登出）；官方 token 将过期时绕过缓存重读一次（官方 CLI 可能
+刚刷新），仍过期报错提示 login。只有自有源刷新，刷新只写自有文件；
+400/401（免费线）或 invalid_grant（订阅线）只删自有文件。
+
+**单飞刷新是正确性前提。** 每线一把锁持锁跨「读-判-刷-写」全程 + 5s 缓存：
+并发双刷在订阅轮换下会让第二个请求拿旧 refresh_token 收 invalid_grant 并
+误删凭据。上游 401/403 只清缓存不删文件（下一请求重读自愈，覆盖官方 CLI
+刚轮换的场景）；候选冷却沿用全局既有 401 行为，不在 qwen 分支特判，也不做
+响应后刷新重试（只做请求前 leeway 刷新）。
+
+**指纹与载荷取舍。** 免费线逐字复刻 DashScope 指纹头（QwenCode UA 双头 +
+CacheControl + AuthType）；订阅线 Bearer + QwenCode UA 单头（core 主线
+default.ts 形状；harness 仅 Bearer 的分歧记录于 QWEN.md）。请求体特征（metadata.sessionId/promptId、
+preserve_thinking、cache_control 断点）不移植：网关无 CLI 会话上下文，
+这些是改语义/计费的载荷旋钮，头合同已满足指纹要求。两处刻意偏离上游的
+凭据语义（expiry 缺失不刷新、刷新缺 resource_url 保留旧值）见 QWEN.md。
 
 ## go-json 的位置
 

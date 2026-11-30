@@ -66,3 +66,15 @@ func TestLoginZcodeHelpShowsFlags(t *testing.T) {
 		}
 	}
 }
+
+func TestLoginQwenHelpShowsFlags(t *testing.T) {
+	out, _, err := executeRoot(t, "login", "qwen", "--help")
+	if err != nil {
+		t.Fatalf("login qwen help: %v", err)
+	}
+	for _, want := range []string{"--line", "--auth-url", "--web-url", "--timeout", "--no-browser"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("login qwen help missing %q:\n%s", want, out)
+		}
+	}
+}

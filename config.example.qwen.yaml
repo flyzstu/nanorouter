@@ -1,0 +1,83 @@
+# Qwen 路由示例配置（免费 OAuth 线 + 订阅线）
+#
+# 使用方法：
+# 1. 登录（二选一或都登）：
+#      nanorouter login qwen                        # 免费 OAuth 线（默认）
+#      nanorouter login qwen --line subscription    # 订阅线（付费会员）
+#    headless 机器加 --no-browser，复制打印的 URL 到本地浏览器授权。
+#    未登录时网关只读回退官方 qwen CLI 的凭据（~/.qwen/），本机已装官方
+#    CLI 并登录过的话可以跳过 login 直接用。
+# 2. 复制此文件为 config.yaml 或合并到现有配置
+# 3. 启动 nanorouter 即可使用 Qwen 模型
+#
+# 两条线的 base_url 都可省略：免费线由凭据 resource_url 动态决定
+# （无协议补 https://，不以 /v1 结尾追加 /v1，缺省
+# dashscope.aliyuncs.com/compatible-mode/v1）；订阅线缺省
+# api.qwen.ai/compatible-mode/v1。显式配置 base_url 静态覆盖。
+
+routes:
+  qwen-free:
+    label: Qwen Coder（免费 OAuth）
+    candidates:
+      - id: qwen-oauth-coder
+        qwen_oauth: true
+        # base_url 省略：由凭据 resource_url 动态决定。
+        model: coder-model          # 上游 OAuth 模式硬编码模型，勿改
+        expose_as: qwen-coder
+        vision: true                # 上游声明 coder-model 收图
+        enabled: true
+        attempt_timeout: 120s
+        responses_via_chat_completions: true
+        # 探活/下游若带 reasoning_effort 被上游拒绝，可清洗：
+        # drop_request_fields: ["reasoning_effort"]
+
+  qwen-subscription:
+    label: Qwen 订阅
+    candidates:
+      - id: qwen-sub-qwen4-max
+        qwen_subscription: true
+        # base_url 可省略，默认 https://api.qwen.ai/compatible-mode/v1
+        model: qwen4-max
+        expose_as: qwen4-max        # 与官方 wire id 同名，客户端零改动
+        context_length: 1000000     # 官方 modelMetadata.contextWindowSize
+        vision: true
+        enabled: true
+        attempt_timeout: 120s
+        responses_via_chat_completions: true
+
+      - id: qwen-sub-qwen38-max
+        qwen_subscription: true
+        model: qwen3.8-max
+        expose_as: qwen3.8-max
+        context_length: 1000000
+        vision: true
+        enabled: true
+        attempt_timeout: 120s
+        responses_via_chat_completions: true
+
+      - id: qwen-sub-qwen38-flash
+        qwen_subscription: true
+        model: qwen3.8-flash
+        expose_as: qwen3.8-flash
+        context_length: 1000000
+        vision: true
+        enabled: true
+        attempt_timeout: 120s
+        responses_via_chat_completions: true
+
+# 凭据解析顺序（两条线同构）：
+#   api_key_env 环境变量 → ~/.nanorouter/qwen_oauth_creds.json /
+#   qwen_subscription_credentials.json（login qwen 写入，0600）→
+#   官方 ~/.qwen/oauth_creds.json / subscription_credentials.json（只读）。
+#
+# 刷新策略：只有自有文件源的 token 会被刷新（提前 30s，单飞锁防并发双刷）；
+# 官方源永不刷新——订阅线 refresh_token 每次刷新必轮换，替官方刷新会让
+# 官方 CLI 遇 invalid_grant 自删凭据（静默登出）。官方 token 过期时请让
+# 官方 CLI 完成刷新，或运行 login qwen 建立自有凭据。
+#
+# 指纹合同（对齐 qwen-code 0.29.1）：
+#   免费线推理带 User-Agent / X-DashScope-UserAgent:
+#     QwenCode/0.29.1 (<platform>; <arch>)
+#     X-DashScope-CacheControl: enable、X-DashScope-AuthType: qwen-oauth
+#   订阅线推理带 Authorization: Bearer + QwenCode UA（core 主线形状）。
+# 详见 QWEN.md。

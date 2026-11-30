@@ -311,6 +311,10 @@ func (r *Router) resolveCandidateAPIKey(ctx context.Context, u Candidate) string
 	if key := resolveAPIKey(u.APIKeyEnv); key != "" {
 		return key
 	}
+	if u.QwenOAuth || u.QwenSubscription {
+		// 仅供日志脱敏的只读窥视：刷新在 do() 内持锁执行，这里不触发副作用。
+		return r.peekQwenAccessToken(u)
+	}
 	if u.MistralTokenFile {
 		// Mistral 候选没有数据库凭据（API key 不会自动刷新），凭据文件
 		// 是 env 未命中后的唯一回退。
