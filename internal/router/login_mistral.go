@@ -58,10 +58,17 @@ const (
 	// mistralMaxPollFailures 连续轮询失败上限（官方 _max_consecutive_poll_failures）。
 	mistralMaxPollFailures = 3
 
+	// MistralVibeVersion 是对齐的官方 mistral-vibe 客户端版本；
+	// 升级对齐版本时只需改此处，登录/推理/目录 UA 与 metadata.version 同步更新。
+	MistralVibeVersion = "3.2.0"
+
 	// mistralUserAgent 在 sign-in / poll / exchange 三条请求上声明第一方客户端身份，
-	// 与官方 vibe/utils/http.py 的 get_user_agent() 一致（Mistral-Vibe/{__version__}）。
-	// 升级所对齐的上游版本时同步修改。
-	mistralUserAgent = "Mistral-Vibe/3.1.4"
+	// 与官方客户端版本一致（Mistral-Vibe/{__version__}）。
+	mistralUserAgent = "Mistral-Vibe/" + MistralVibeVersion
+
+	// mistralVibeAPIUserAgent 对齐官方 vibe/utils/http.py 的 get_user_agent("mistral")：
+	// 推理与模型目录请求携带 mistral-client-python/Mistral-Vibe/<version>。
+	mistralVibeAPIUserAgent = "mistral-client-python/Mistral-Vibe/" + MistralVibeVersion
 
 	// mistralChatBaseURL 是候选 base_url 的正确形态：网关按 base+"/"+path
 	// 拼接（path=chat/completions），漏掉 /v1 会被上游 404

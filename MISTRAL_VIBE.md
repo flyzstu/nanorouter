@@ -16,7 +16,12 @@ API key，之后请求标准 OpenAI 兼容的 chat completions 协议；响应�
 - **Origin 校验**：登录服务返回的 sign_in_url / poll_url 必须落在 console /
   api origin 下，防止授权过程被引到第三方页面
 - **第一方身份**：sign-in / poll / exchange 请求携带
-  `User-Agent: Mistral-Vibe/3.1.4`，与官方客户端一致
+  `User-Agent: Mistral-Vibe/3.2.0`；配置了 `mistral_compat`、
+  `mistral_token_file` 或 `vibe_catalog` 的候选在推理与模型目录请求中自动携带
+  `User-Agent: mistral-client-python/Mistral-Vibe/3.2.0`（不再继承全局
+  `user_agent`，显式候选 `user_agent` 仍优先）、`x-affinity` 会话头及
+  请求体 `metadata` 归因（含 `call_source: "vibe_code"`、`host_kind: "local"`、
+  `call_type`、`session_id`、`message_id` 等），与官方客户端一致
 - **模型自动发现**：`vibe_catalog: true` 拉取 `/model-catalog`，把模型、上下文
   窗口与推理档位直接发布到 `/v1/models`
 
@@ -141,8 +146,10 @@ GET {base_url}/model-catalog?surface=vibe-code
 
 - 凭据是普通平台 API key，不是 OAuth refresh token：不自动刷新，失效后
   重新 `login mistral`
-- 上游协议是 OpenAI 兼容的 Chat Completions：没有请求侧转换层，
-  `anthropic` 等开关不适用；响应侧可选的 `mistral_compat` 仅做形状规整
+- 上游协议是 OpenAI 兼容的 Chat Completions（`anthropic` 等开关不适用）；
+  启用 `mistral_compat` / `mistral_token_file` / `vibe_catalog` 的候选会在
+  请求侧自动补齐第一方 `User-Agent`、`x-affinity` 与 `metadata` 归因，
+  `mistral_compat` 额外在响应侧做形状规整并按需补 `top_p: 1`
 
 ## 安全说明
 

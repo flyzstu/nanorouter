@@ -23,7 +23,6 @@ const (
 	// 失败后 1 分钟重试：目录短暂不可用（发布窗口、网络抖动）不该让自动发现停摆一刻钟。
 	vibeCatalogRetryInterval = time.Minute
 	vibeCatalogMaxBody       = 1 << 20
-	vibeCatalogUserAgent     = "nanorouter"
 )
 
 // vibeModel 是目录里可路由的一个模型。contextLength 为 0 表示目录未声明。
@@ -160,7 +159,8 @@ func (r *Router) fetchVibeCatalog(ctx context.Context, u Candidate) ([]vibeModel
 	req.Header.Set("Accept", "application/json")
 	userAgent := u.UserAgent
 	if userAgent == "" {
-		userAgent = vibeCatalogUserAgent
+		// 未显式覆盖时发 Mistral Vibe 第一方 SDK UA，避免退化成 Go 默认或普通网关标识。
+		userAgent = mistralVibeAPIUserAgent
 	}
 	req.Header.Set("User-Agent", userAgent)
 	resp, err := r.client.Do(req)

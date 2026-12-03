@@ -382,3 +382,45 @@ func TestVibeCatalogFailureRedactsCredential(t *testing.T) {
 		t.Fatalf("err=%v", err)
 	}
 }
+
+func TestVibeCatalogUserAgent(t *testing.T) {
+	var (
+		mu     sync.Mutex
+		gotUAs []string
+	)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+		mu.Lock()
+		gotUAs = append(gotUAs, q.Header.Get("User-Agent"))
+		mu.Unlock()
+		_, _ = w.Write([]byte(vibeCatalogFixture))
+	}))
+	defer upstream.Close()
+
+	// 不开启 VibeCatalog 避免后台 runVibeCatalog 竞态额外发一次请求。
+	t.Setenv("VIBE_CATALOG_KEY", "test-key")
+	r := newMistralTestRouter(t, Config{
+		Routes: map[string]Route{"mistral": {Candidates: []Candidate{{
+			ID: "vibe", BaseURL: upstream.URL, APIKeyEnv: "VIBE_CATALOG_KEY", Model: "m",
+		}}}},
+	})
+	baseCandidate := Candidate{ID: "vibe", BaseURL: upstream.URL, APIKeyEnv: "VIBE_CATALOG_KEY"}
+	if _, err := r.fetchVibeCatalog(context.Background(), baseCandidate); err != nil {
+		t.Fatalf("default ua fetch: %v", err)
+	}
+	override := baseCandidate
+	override.UserAgent = "custom-catalog-ua/1.0"
+	if _, err := r.fetchVibeCatalog(context.Background(), override); err != nil {
+		t.Fatalf("override ua fetch: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(gotUAs) != 2 {
+		t.Fatalf("requests=%d", len(gotUAs))
+	}
+	if gotUAs[0] != mistralVibeAPIUserAgent {
+		t.Fatalf("default ua=%q want %q", gotUAs[0], mistralVibeAPIUserAgent)
+	}
+	if gotUAs[1] != "custom-catalog-ua/1.0" {
+		t.Fatalf("override ua=%q want custom-catalog-ua/1.0", gotUAs[1])
+	}
+}

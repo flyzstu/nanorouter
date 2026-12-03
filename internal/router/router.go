@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/pprof"
@@ -953,7 +954,7 @@ func (r *Router) proxy(endpoint string, defaultRoutes ...string) http.HandlerFun
 			// 同一请求中失败或拥塞的候选不再重复尝试，避免权重导致的原地重试。
 			attempted[u.ID] = true
 			var prepared preparedAttempt
-			prepErr := r.prepareAttempt(ctx, payload, u, endpoint, requestID, routeName, &prepared)
+			prepErr := r.prepareAttempt(ctx, payload, u, endpoint, requestID, routeName, sessionAffinity, &prepared)
 			if prepErr != nil {
 				if reservedProbe {
 					r.releaseProbe(u)
@@ -1101,7 +1102,7 @@ type proxyRequestError struct {
 }
 
 // prepareAttempt 按候选协议生成上游请求体；返回的错误由调用方统一写回。
-func (r *Router) prepareAttempt(ctx context.Context, payload map[string]any, u Candidate, endpoint, requestID, routeName string, prepared *preparedAttempt) *proxyRequestError {
+func (r *Router) prepareAttempt(ctx context.Context, payload map[string]any, u Candidate, endpoint, requestID, routeName, sessionAffinity string, prepared *preparedAttempt) *proxyRequestError {
 	prepared.payload = payload
 	prepared.upstreamEndpoint = endpoint
 	switch {
@@ -1153,9 +1154,18 @@ func (r *Router) prepareAttempt(ctx context.Context, payload map[string]any, u C
 	// 只规整最终仍是 Chat Completions 的响应；Anthropic 候选即使
 	// 误配 mistral_compat，也由协议适配器处理且配置校验已拒绝。
 	prepared.mistralCompat = u.MistralCompat && prepared.upstreamEndpoint == "chat_completions"
+	if (prepared.mistralCompat || u.isMistralVibe()) && prepared.upstreamEndpoint == "chat_completions" {
+		// 克隆顶层 map，防止故障切换到非 Mistral 候选时把采样补齐或 Vibe 归因带过去。
+		prepared.payload = maps.Clone(prepared.payload)
+	}
 	if prepared.mistralCompat {
 		// temperature=0 的请求补 top_p=1，否则 Mistral 以 3054 拒绝。
 		normalizeMistralSampling(prepared.payload)
+	}
+	if u.isMistralVibe() && prepared.upstreamEndpoint == "chat_completions" {
+		// 对齐官方 mistral-vibe 客户端：在协议转换与字段清洗之后补发 metadata 归因，
+		// 覆盖原生 Chat Completions 与 responses_via_chat_completions 两条路径。
+		applyMistralVibeMetadata(prepared.payload, sessionAffinity)
 	}
 	prepared.streamUsage = streamWantsUsage(prepared.payload)
 	prepared.encoded, _ = json.Marshal(prepared.payload)
@@ -1738,6 +1748,10 @@ func (r *Router) do(ctx context.Context, u Candidate, endpoint string, streamed 
 		ua = "ZCode/" + ZcodeClientVersion + zcodeUserAgentSuffix
 	} else if ua == "" && u.SimulateOpenCode {
 		ua = defaultOpenCodeUserAgent
+	} else if ua == "" && u.isMistralVibe() {
+		// 未显式配置 user_agent 时对 Mistral Vibe 候选默认发送第一方 SDK UA，
+		// 避免继承全局 user_agent（如 claude-cli/...）导致归因失配。
+		ua = mistralVibeAPIUserAgent
 	} else if ua == "" {
 		ua = r.userAgent
 	}
@@ -1871,6 +1885,18 @@ func (r *Router) do(ctx context.Context, u Candidate, endpoint string, streamed 
 	}
 
 	// 注入候选自定义 Headers（显式配置可覆盖默认值）
+	if u.isMistralVibe() {
+		affinity := mistralVibePayloadSessionID(payload)
+		if affinity == "" && incomingReq != nil {
+			affinity = strings.TrimSpace(incomingReq.Header.Get(sessionAffinityHeader))
+			if affinity == "" {
+				affinity = strings.TrimSpace(incomingReq.Header.Get("X-Session-Id"))
+			}
+		}
+		if affinity != "" {
+			req.Header.Set("x-affinity", affinity)
+		}
+	}
 	for k, v := range u.Headers {
 		req.Header.Set(k, v)
 	}

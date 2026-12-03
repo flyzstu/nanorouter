@@ -1,6 +1,7 @@
 package router
 
 import (
+	"database/sql"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -397,4 +398,253 @@ func TestMistralCompatGreedySamplingAddsTopP(t *testing.T) {
 			}
 		})
 	}
+}
+
+func newMistralTestRouter(t *testing.T, cfg Config) *Router {
+	t.Helper()
+	db, err := sql.Open("sqlite3", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := Migrate(t.Context(), db); err != nil {
+		t.Fatal(err)
+	}
+	r, err := New(cfg, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = r.Close(t.Context()) })
+	return r
+}
+
+func TestMistralVibeAttributionMetadataAndHeaders(t *testing.T) {
+	type capturedReq struct {
+		ua       string
+		affinity string
+		body     map[string]any
+	}
+	captureUpstream := func(t *testing.T) (*httptest.Server, *[]capturedReq) {
+		t.Helper()
+		var got []capturedReq
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Errorf("read body: %v", err)
+			}
+			var body map[string]any
+			if err := json.Unmarshal(raw, &body); err != nil {
+				t.Errorf("decode body: %v", err)
+			}
+			got = append(got, capturedReq{
+				ua:       r.Header.Get("User-Agent"),
+				affinity: r.Header.Get("x-affinity"),
+				body:     body,
+			})
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(mistralThinkingCompletion))
+		}))
+		return srv, &got
+	}
+
+	t.Run("default UA overrides global UA and injects Vibe metadata + x-affinity", func(t *testing.T) {
+		upstream, got := captureUpstream(t)
+		defer upstream.Close()
+
+		r := newMistralTestRouter(t, Config{
+			UserAgent: "claude-cli/2.1.326",
+			Routes: map[string]Route{
+				"mistral": {Candidates: []Candidate{{
+					ID:            "mistral-compat",
+					BaseURL:       upstream.URL + "/v1",
+					Model:         "zai-glm-5-3-flash",
+					MistralCompat: true,
+				}}},
+			},
+		})
+
+		rec := postJSON(t, r, "/v1/chat/completions", `{"model":"mistral","messages":[{"role":"user","content":"hello"}]}`)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		if len(*got) != 1 {
+			t.Fatalf("requests=%d", len(*got))
+		}
+		req := (*got)[0]
+		if req.ua != mistralVibeAPIUserAgent {
+			t.Fatalf("user-agent=%q want %q", req.ua, mistralVibeAPIUserAgent)
+		}
+		meta, ok := req.body["metadata"].(map[string]any)
+		if !ok {
+			t.Fatalf("missing metadata in body: %v", req.body)
+		}
+		for k, want := range map[string]string{
+			"call_source":      "vibe_code",
+			"host_kind":        "local",
+			"call_type":        "main_call",
+			"version":          MistralVibeVersion,
+			"agent_entrypoint": "cli",
+			"agent_version":    MistralVibeVersion,
+			"client_name":      "vibe_rs",
+			"client_version":   MistralVibeVersion,
+		} {
+			if gotVal, _ := meta[k].(string); gotVal != want {
+				t.Fatalf("metadata[%q]=%v want %q", k, meta[k], want)
+			}
+		}
+		for _, k := range []string{"os", "arch", "session_id", "message_id"} {
+			if gotVal, _ := meta[k].(string); gotVal == "" {
+				t.Fatalf("metadata[%q] is empty: %v", k, meta)
+			}
+		}
+		if req.affinity == "" || req.affinity != stringValue(meta["session_id"]) {
+			t.Fatalf("x-affinity=%q session_id=%q", req.affinity, stringValue(meta["session_id"]))
+		}
+
+		// 同对话第二轮且最后一条为 tool 结果：session_id / x-affinity 保持稳定，call_type 切为 secondary_call。
+		rec2 := postJSON(t, r, "/v1/chat/completions", `{"model":"mistral","messages":[{"role":"user","content":"hello"},{"role":"assistant","content":"ok"},{"role":"tool","tool_call_id":"call_1","name":"f","content":"done"}]}`)
+		if rec2.Code != http.StatusOK {
+			t.Fatalf("status2=%d body=%s", rec2.Code, rec2.Body.String())
+		}
+		req2 := (*got)[1]
+		meta2, _ := req2.body["metadata"].(map[string]any)
+		if stringValue(meta2["call_type"]) != "secondary_call" {
+			t.Fatalf("call_type=%v want secondary_call", meta2["call_type"])
+		}
+		if stringValue(meta2["session_id"]) != stringValue(meta["session_id"]) {
+			t.Fatalf("session_id drifted: %q -> %q", stringValue(meta["session_id"]), stringValue(meta2["session_id"]))
+		}
+		if req2.affinity != req.affinity {
+			t.Fatalf("x-affinity drifted: %q -> %q", req.affinity, req2.affinity)
+		}
+		if stringValue(meta2["message_id"]) == stringValue(meta["message_id"]) {
+			t.Fatalf("message_id should vary per request: %q", stringValue(meta["message_id"]))
+		}
+	})
+
+	t.Run("incoming session header, explicit UA, and explicit x-affinity win; metadata merges strings only", func(t *testing.T) {
+		upstream, got := captureUpstream(t)
+		defer upstream.Close()
+
+		r := newMistralTestRouter(t, Config{
+			UserAgent: "claude-cli/2.1.326",
+			Routes: map[string]Route{
+				"mistral": {Candidates: []Candidate{{
+					ID:               "mistral-token",
+					BaseURL:          upstream.URL + "/v1",
+					Model:            "mistral-large-4",
+					MistralTokenFile: true,
+					UserAgent:        "custom-vibe-ua/9.9",
+					Headers:          map[string]string{"x-affinity": "pinned-affinity"},
+				}}},
+			},
+		})
+
+		httpReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"mistral","metadata":{"custom_tag":"keep","bad_num":123,"call_source":"wrong"},"messages":[{"role":"user","content":"hi"}]}`))
+		httpReq.Header.Set("X-Session-Id", "downstream-ses-42")
+		rec := httptest.NewRecorder()
+		r.Handler().ServeHTTP(rec, httpReq)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		req := (*got)[0]
+		if req.ua != "custom-vibe-ua/9.9" {
+			t.Fatalf("user-agent=%q want custom override", req.ua)
+		}
+		if req.affinity != "pinned-affinity" {
+			t.Fatalf("x-affinity=%q want pinned-affinity", req.affinity)
+		}
+		meta, _ := req.body["metadata"].(map[string]any)
+		if stringValue(meta["session_id"]) != "downstream-ses-42" {
+			t.Fatalf("session_id=%v want downstream-ses-42", meta["session_id"])
+		}
+		if stringValue(meta["custom_tag"]) != "keep" {
+			t.Fatalf("custom_tag=%v want keep", meta["custom_tag"])
+		}
+		if _, exists := meta["bad_num"]; exists {
+			t.Fatalf("non-string metadata leaked: %v", meta)
+		}
+		if stringValue(meta["call_source"]) != "vibe_code" {
+			t.Fatalf("call_source=%v want vibe_code", meta["call_source"])
+		}
+	})
+
+	t.Run("responses_via_chat_completions preserves Vibe attribution", func(t *testing.T) {
+		upstream, got := captureUpstream(t)
+		defer upstream.Close()
+
+		r := newMistralTestRouter(t, Config{
+			UserAgent: "claude-cli/2.1.326",
+			Routes: map[string]Route{
+				"mistral": {Candidates: []Candidate{{
+					ID:                          "mistral-resp",
+					BaseURL:                     upstream.URL + "/v1",
+					Model:                       "mistral-large-4",
+					MistralCompat:               true,
+					ResponsesViaChatCompletions: true,
+				}}},
+			},
+		})
+
+		rec := postJSON(t, r, "/v1/responses", `{"model":"mistral","input":"hello responses"}`)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		req := (*got)[0]
+		if req.ua != mistralVibeAPIUserAgent {
+			t.Fatalf("user-agent=%q want %q", req.ua, mistralVibeAPIUserAgent)
+		}
+		meta, _ := req.body["metadata"].(map[string]any)
+		if stringValue(meta["call_source"]) != "vibe_code" || req.affinity == "" || req.affinity != stringValue(meta["session_id"]) {
+			t.Fatalf("responses attribution incomplete: meta=%v affinity=%q", meta, req.affinity)
+		}
+	})
+
+	t.Run("non-Mistral candidate and failover do not inherit Vibe metadata or UA", func(t *testing.T) {
+		failMistral := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":{"message":"down"}}`))
+		}))
+		defer failMistral.Close()
+
+		fallbackUpstream, gotFallback := captureUpstream(t)
+		defer fallbackUpstream.Close()
+
+		r := newMistralTestRouter(t, Config{
+			UserAgent: "global-ua/1.0",
+			Routes: map[string]Route{
+				"mixed": {
+					Strategy: "ordered",
+					Candidates: []Candidate{
+						{
+							ID:            "mistral-primary",
+							BaseURL:       failMistral.URL + "/v1",
+							Model:         "m1",
+							MistralCompat: true,
+						},
+						{
+							ID:      "generic-backup",
+							BaseURL: fallbackUpstream.URL + "/v1",
+							Model:   "m2",
+						},
+					},
+				},
+			},
+		})
+
+		rec := postJSON(t, r, "/v1/chat/completions", `{"model":"mixed","messages":[{"role":"user","content":"hi"}]}`)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		req := (*gotFallback)[0]
+		if req.ua != "global-ua/1.0" {
+			t.Fatalf("fallback user-agent=%q want global-ua/1.0", req.ua)
+		}
+		if req.affinity != "" {
+			t.Fatalf("fallback received unexpected x-affinity=%q", req.affinity)
+		}
+		if _, hasMeta := req.body["metadata"]; hasMeta {
+			t.Fatalf("fallback leaked metadata: %v", req.body["metadata"])
+		}
+	})
 }

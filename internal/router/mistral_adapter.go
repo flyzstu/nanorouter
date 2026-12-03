@@ -3,7 +3,11 @@ package router
 import (
 	"bufio"
 	"bytes"
+	"crypto/rand"
+	"crypto/sha256"
+	"fmt"
 	"io"
+	"runtime"
 	"strings"
 
 	json "github.com/goccy/go-json"
@@ -480,4 +484,117 @@ func isZeroNumber(v any) bool {
 		return err == nil && f == 0
 	}
 	return false
+}
+
+func mistralVibePlatformOS() string {
+	switch runtime.GOOS {
+	case "windows", "darwin", "linux":
+		return runtime.GOOS
+	default:
+		return runtime.GOOS
+	}
+}
+
+func mistralVibePlatformArch() string {
+	switch runtime.GOARCH {
+	case "amd64":
+		return "x86_64"
+	case "arm64":
+		return "arm64"
+	case "386":
+		return "i386"
+	default:
+		return runtime.GOARCH
+	}
+}
+
+func mistralVibeUUIDFromBytes(b [16]byte) string {
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+func mistralVibeRandomUUID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		sum := sha256.Sum256([]byte(newID()))
+		copy(b[:], sum[:16])
+	}
+	return mistralVibeUUIDFromBytes(b)
+}
+
+// mistralVibeSessionIDFor 解析本次 Mistral Vibe 请求的 session_id：
+// 优先复用下游传入的会话标识；未传时按首轮 user 消息内容稳定派生 UUIDv4，
+// 确保同一对话的多轮请求与 x-affinity 保持一致。
+func mistralVibeSessionIDFor(payload map[string]any, incomingSessionID string) string {
+	if s := strings.TrimSpace(incomingSessionID); s != "" {
+		return s
+	}
+	messages, _ := payload["messages"].([]any)
+	seed := zcodeConversationSeed(messages)
+	if seed == "" || seed == "{}" {
+		return mistralVibeRandomUUID()
+	}
+	sum := sha256.Sum256([]byte("mistral-vibe-session\x00" + seed))
+	var b [16]byte
+	copy(b[:], sum[:16])
+	return mistralVibeUUIDFromBytes(b)
+}
+
+// mistralVibeCallType 对齐 vibe/app_server/_completion_attribution.py：
+// 末条消息是 tool 结果时视作工具循环的二次调用，其余归为 main_call。
+func mistralVibeCallType(payload map[string]any) string {
+	messages, _ := payload["messages"].([]any)
+	if len(messages) > 0 {
+		if last, ok := messages[len(messages)-1].(map[string]any); ok {
+			if role, _ := last["role"].(string); role == "tool" {
+				return "secondary_call"
+			}
+		}
+	}
+	return "main_call"
+}
+
+// applyMistralVibeMetadata 向 Chat Completions 请求体写入 Mistral Vibe 官方
+// 第一方归因字段（call_source: "vibe_code" 等）。上游校验 metadata 仅接受字符串值，
+// 合并下游既有 metadata 时会丢弃非字符串字段并让 Vibe 归因字段优先。
+func applyMistralVibeMetadata(payload map[string]any, incomingSessionID string) string {
+	sessionID := mistralVibeSessionIDFor(payload, incomingSessionID)
+	meta := make(map[string]any, 13)
+	if existing, ok := payload["metadata"].(map[string]any); ok {
+		for k, v := range existing {
+			if s, ok := v.(string); ok {
+				meta[k] = s
+			}
+		}
+	}
+	meta["os"] = mistralVibePlatformOS()
+	meta["arch"] = mistralVibePlatformArch()
+	if osVer := zcodeOSVersion(); osVer != "" {
+		meta["os_version"] = osVer
+	}
+	meta["version"] = MistralVibeVersion
+	meta["agent_entrypoint"] = "cli"
+	meta["agent_version"] = MistralVibeVersion
+	meta["client_name"] = "vibe_rs"
+	meta["client_version"] = MistralVibeVersion
+	meta["session_id"] = sessionID
+	meta["call_type"] = mistralVibeCallType(payload)
+	meta["call_source"] = "vibe_code"
+	meta["host_kind"] = "local"
+	meta["message_id"] = mistralVibeRandomUUID()
+	payload["metadata"] = meta
+	return sessionID
+}
+
+func mistralVibePayloadSessionID(payload map[string]any) string {
+	if payload == nil {
+		return ""
+	}
+	meta, ok := payload["metadata"].(map[string]any)
+	if !ok {
+		return ""
+	}
+	sid, _ := meta["session_id"].(string)
+	return strings.TrimSpace(sid)
 }

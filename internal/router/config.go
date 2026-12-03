@@ -543,6 +543,13 @@ func (c Candidate) IsAggregateEnabled() bool {
 	return c.AggregateEnabled == nil || *c.AggregateEnabled
 }
 
+// isMistralVibe 判断候选是否指向 Mistral Vibe 上游：配置了响应规整、
+// 浏览器登录凭据文件或 Vibe 模型目录中任一项即视为 Mistral Vibe 候选，
+// 推理与目录请求自动补齐第一方 UA、x-affinity 与 metadata 归因。
+func (c Candidate) isMistralVibe() bool {
+	return c.MistralCompat || c.MistralTokenFile || c.VibeCatalog
+}
+
 func (c Candidate) IsProbeEnabled(global HealthCheckConfig) bool {
 	if c.Probe != nil {
 		return *c.Probe
