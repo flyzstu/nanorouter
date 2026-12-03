@@ -270,6 +270,7 @@ type mistralSSEAdapter struct {
 	created      int64
 	finished     bool
 	finishReason string
+	inBandErr    *streamInBandError
 	err          error
 }
 
@@ -317,6 +318,11 @@ func (a *mistralSSEAdapter) Usage() Usage {
 	return a.usage
 }
 
+// StreamError 返回适配前在原始上游帧中观测到的流内错误（保留原始 raw_status_code）。
+func (a *mistralSSEAdapter) StreamError() *streamInBandError {
+	return a.inBandErr
+}
+
 func (a *mistralSSEAdapter) fill() {
 	line, err := readSSELine(a.reader, maxUpstreamResponseBody)
 	if len(line) > 0 {
@@ -349,7 +355,16 @@ func (a *mistralSSEAdapter) handleData(payload []byte) {
 	}
 	object := stringValue(chunk["object"])
 	if object != "chat.completion.chunk" {
-		// 错误帧与未知事件不是 chat chunk，保持原样避免损坏语义。
+		if inBand := detectStreamInBandError(chunk); inBand != nil && a.inBandErr == nil {
+			a.inBandErr = inBand
+		}
+		if object == "error" {
+			// Mistral 流内扁平错误体规整为 OpenAI {"error": {...}} 信封，
+			// 便于 OpenAI SDK、mistral-vibe 与 streamChatAsResponses 统一识别。
+			a.writeRaw(mistralErrorToOpenAI(payload))
+			return
+		}
+		// 其余错误帧与未知事件不是 chat chunk，保持原样避免损坏语义。
 		a.writeRaw(payload)
 		return
 	}

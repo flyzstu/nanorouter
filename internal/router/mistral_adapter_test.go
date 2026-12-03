@@ -648,3 +648,53 @@ func TestMistralVibeAttributionMetadataAndHeaders(t *testing.T) {
 		}
 	})
 }
+
+func TestMistralSSEAdapterNormalizesFlatErrorFrame(t *testing.T) {
+	input := strings.Join([]string{
+		`data: {"object":"error","message":"boom","type":"server_error","code":"5000","raw_status_code":502}`,
+		``,
+		`data: [DONE]`,
+		``,
+	}, "\n")
+	adapter := newMistralSSEAdapter(io.NopCloser(strings.NewReader(input)), false)
+	output, err := io.ReadAll(adapter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(output), "raw_status_code") {
+		t.Fatalf("raw_status_code leaked into SSE output: %s", output)
+	}
+	frames := sseDataFrames(t, string(output))
+	if len(frames) != 2 || frames[1] != "[DONE]" {
+		t.Fatalf("frames=%#v output=%s", frames, output)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(frames[0]), &parsed); err != nil {
+		t.Fatal(err)
+	}
+	inner, _ := parsed["error"].(map[string]any)
+	if inner == nil || stringValue(inner["message"]) != "boom" || stringValue(inner["type"]) != "server_error" || stringValue(inner["code"]) != "5000" {
+		t.Fatalf("normalized error frame=%#v", parsed)
+	}
+	streamErr := adapter.StreamError()
+	if streamErr == nil || streamErr.status != 502 || streamErr.message != "boom" {
+		t.Fatalf("StreamError()=%+v", streamErr)
+	}
+}
+
+func TestMistralSSEAdapterPreservesEnvelopeErrorFrame(t *testing.T) {
+	input := "data: {\"error\":{\"message\":\"bad\",\"raw_status_code\":400}}\n\ndata: [DONE]\n\n"
+	adapter := newMistralSSEAdapter(io.NopCloser(strings.NewReader(input)), false)
+	output, err := io.ReadAll(adapter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frames := sseDataFrames(t, string(output))
+	if len(frames) != 2 || frames[0] != `{"error":{"message":"bad","raw_status_code":400}}` {
+		t.Fatalf("frames=%#v", frames)
+	}
+	streamErr := adapter.StreamError()
+	if streamErr == nil || streamErr.status != 400 || streamErr.message != "bad" {
+		t.Fatalf("StreamError()=%+v", streamErr)
+	}
+}

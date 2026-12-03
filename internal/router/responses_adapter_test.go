@@ -442,3 +442,95 @@ func TestResponsesAdapterEndToEndParallelFunctionRoundTrip(t *testing.T) {
 		t.Fatalf("recorded total_tokens=%d err=%v", tokens, err)
 	}
 }
+
+func TestStreamChatAsResponsesFailsOnFinishReasonError(t *testing.T) {
+	stream := strings.Join([]string{
+		`data: {"choices":[{"delta":{"content":"partial"},"finish_reason":null}]}`,
+		"",
+		`data: {"choices":[{"delta":{},"finish_reason":"error"}]}`,
+		"",
+		`data: [DONE]`,
+		"",
+	}, "\n")
+	resp := &http.Response{Body: io.NopCloser(strings.NewReader(stream))}
+	rec := httptest.NewRecorder()
+	_, err := (&Router{}).streamChatAsResponses(rec, resp, "public-model")
+	if err == nil {
+		t.Fatal("expected error for finish_reason=error")
+	}
+	var inBand *streamInBandError
+	if !strings.Contains(err.Error(), "finish_reason=error") || !isAsStreamInBandError(err, &inBand) {
+		t.Fatalf("err=%v want *streamInBandError", err)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, `"delta":"partial"`) || !strings.Contains(body, "event: error") {
+		t.Fatalf("missing partial/error events:\n%s", body)
+	}
+	if strings.Contains(body, "event: response.completed") {
+		t.Fatalf("must not emit response.completed after finish_reason=error:\n%s", body)
+	}
+}
+
+func isAsStreamInBandError(err error, target **streamInBandError) bool {
+	if err == nil {
+		return false
+	}
+	if v, ok := err.(*streamInBandError); ok {
+		*target = v
+		return true
+	}
+	return false
+}
+
+func TestStreamChatAsResponsesFailsOnFlatErrorObject(t *testing.T) {
+	stream := strings.Join([]string{
+		`data: {"object":"error","message":"bad input","type":"invalid_request_error","raw_status_code":400}`,
+		"",
+		`data: [DONE]`,
+		"",
+	}, "\n")
+	resp := &http.Response{Body: io.NopCloser(strings.NewReader(stream))}
+	rec := httptest.NewRecorder()
+	_, err := (&Router{}).streamChatAsResponses(rec, resp, "public-model")
+	if err == nil {
+		t.Fatal("expected error for flat error object")
+	}
+	var inBand *streamInBandError
+	if !isAsStreamInBandError(err, &inBand) || inBand.status != 400 || inBand.message != "bad input" {
+		t.Fatalf("err=%#v", err)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "event: error") || !strings.Contains(body, "bad input") {
+		t.Fatalf("missing error event:\n%s", body)
+	}
+	if strings.Contains(body, "event: response.completed") {
+		t.Fatalf("must not emit response.completed:\n%s", body)
+	}
+}
+
+func TestChatCompletionToResponseHandlesFlatErrorAndErrorFinishReason(t *testing.T) {
+	flatErr := []byte(`{"object":"error","message":"invalid payload","raw_status_code":400}`)
+	if _, err := chatCompletionToResponse(flatErr, "public-model"); err == nil || !strings.Contains(err.Error(), "invalid payload") {
+		t.Fatalf("expected error for flat error payload, got %v", err)
+	}
+
+	finishErrBody := []byte(`{"id":"chatcmpl-err","choices":[{"index":0,"message":{"role":"assistant","content":""},"finish_reason":"error"}],"usage":{"prompt_tokens":5,"completion_tokens":0,"total_tokens":5}}`)
+	outBytes, err := chatCompletionToResponse(finishErrBody, "public-model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(outBytes, &out); err != nil {
+		t.Fatal(err)
+	}
+	if out["status"] != "failed" {
+		t.Fatalf("status=%v want failed", out["status"])
+	}
+	if _, hasCompleted := out["completed_at"]; hasCompleted {
+		t.Fatalf("failed response must not have completed_at: %#v", out)
+	}
+	errObj, _ := out["error"].(map[string]any)
+	if errObj == nil || stringValue(errObj["code"]) != "upstream_error" {
+		t.Fatalf("error=%#v", out["error"])
+	}
+}

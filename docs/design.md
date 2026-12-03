@@ -232,6 +232,8 @@ SSE 首字节发给下游后不能再安全换模型：会重复文字，或破�
 
 下游客户端取消（断开连接）会取消请求 context，使对上游流的读取中断，但这不代表上游故障：网关区分 `client_canceled` 与真正的上游流错误，只有后者才会冷却候选并计入故障切换，避免一次客户端取消导致该路由在 30 秒内全部 503。
 
+对于上游在 HTTP 200 SSE 流内携带的业务/服务端错误帧（如 `data: {"error": ...}`、Mistral 扁平 `data: {"object": "error", ...}` 或 `finish_reason: "error"`）：原生 `/v1/chat/completions` 仍完整透传原帧（`mistral_compat` 会将扁平 `object: "error"` 规整为 OpenAI `{"error": ...}` 信封且不泄漏 `raw_status_code`）而不中断流或重试，但网关旁路记录为流内错误而非 HTTP 200 成功；其中仅 5xx、未标状态码、429 与 `finish_reason: "error"` 触发候选冷却，明确携带 4xx（非 408/429）的流内错误按 `stream_client` 记账但不冷却上游。`responses_via_chat_completions` 在流式路径遇到上述错误或 `finish_reason: "error"` 时立即发送终止型 `event: error`（绝不补发 `response.completed`），非流式路径将 `finish_reason: "error"` 映射为 `status: "failed"` 并填充非空 `error` 对象。
+
 ## ZCode Coding Plan（Anthropic Messages 上游）
 
 智谱的 ZCode Coding Plan 网关说 Anthropic Messages 协议，与本项目其余上游的 OpenAI 方言不同。移植其访问链（常量、头契约、id 派生、登录兑换）时以 dsh-zhipu-provider 插件为唯一移植源——该插件又复制自参考客户端 `zcode_coding_plan_client.py`；网关路径、客户端版本与 anthropic-version 是上游合同，不做本地改名。

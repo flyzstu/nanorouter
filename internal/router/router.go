@@ -1227,6 +1227,12 @@ func (r *Router) handleStreamingResponse(w http.ResponseWriter, resp *http.Respo
 			// 未请求 usage 时旁路无用量，但收尾帧仍在：只补原因。
 			usage.FinishReason = captured.FinishReason
 		}
+		if capturedErr := mistral.StreamError(); capturedErr != nil {
+			var existing *streamInBandError
+			if streamErr == nil || (errors.As(streamErr, &existing) && existing.status == 0 && capturedErr.status != 0) {
+				streamErr = capturedErr
+			}
+		}
 	}
 	// cancelAttempt 会置空 attemptCtx 的 deadline，必须先判定再取消。
 	attemptTimedOut := errors.Is(a.attemptCtx.Err(), context.DeadlineExceeded) && a.ctx.Err() == nil
@@ -1236,8 +1242,10 @@ func (r *Router) handleStreamingResponse(w http.ResponseWriter, resp *http.Respo
 	if streamErr != nil {
 		// 客户端取消或候选/全局超时都会中断对上游流的读取，但这些都不是
 		// 上游故障；冷却它们会让同一路由陷入无谓的 503 窗口。
-		// 只有真正的上游流错误才需要冷却并计入故障切换。
+		// 只有真正的上游流错误或 5xx/未标状态码的流内错误才需要冷却。
 		clientCanceled := a.request.Context().Err() != nil
+		var inBandErr *streamInBandError
+		isInBand := errors.As(streamErr, &inBandErr)
 		kind, outcome, status := "stream", "stream_interrupted", 0
 		upstreamFault := false
 		switch {
@@ -1247,6 +1255,13 @@ func (r *Router) handleStreamingResponse(w http.ResponseWriter, resp *http.Respo
 			kind, outcome, status = "attempt_timeout", "attempt_timeout", http.StatusGatewayTimeout
 		case a.ctx.Err() != nil:
 			kind, outcome, status = "request_timeout", "request_timeout", http.StatusGatewayTimeout
+		case isInBand && inBandErr.isClientError():
+			// 流内明确携带 4xx 客户端错误（非 408/429）：记账失败但不冷却候选。
+			kind, outcome, status = "stream_client", "stream_error", inBandErr.status
+		case isInBand:
+			kind, outcome, status = "stream", "stream_error", inBandErr.status
+			upstreamFault = true
+			r.fail(a.routeName, a.u, 30*time.Second)
 		default:
 			upstreamFault = true
 			r.fail(a.routeName, a.u, 30*time.Second)
@@ -2159,6 +2174,100 @@ func (r *Router) copyHeaders(w http.ResponseWriter, h http.Header) {
 		}
 	}
 }
+
+// streamInBandError 表示上游在 HTTP 200 SSE 流内发送的错误帧或 finish_reason="error"。
+// status 为上游显式携带的 HTTP 状态码（如 raw_status_code）；0 表示未携带，按服务端故障处理。
+type streamInBandError struct {
+	message string
+	status  int
+}
+
+func (e *streamInBandError) Error() string { return e.message }
+
+// isClientError 判断流内错误是否明确属于 4xx 客户端侧拒绝（不含 408/429），
+// 这类错误记录到账本但不冷却上游候选。
+func (e *streamInBandError) isClientError() bool {
+	return e.status >= 400 && e.status < 500 && e.status != http.StatusTooManyRequests && e.status != http.StatusRequestTimeout
+}
+
+func extractInBandStatus(m map[string]any) int {
+	for _, key := range []string{"raw_status_code", "status_code", "http_status", "status"} {
+		if status := int(number(m[key])); status >= 400 && status <= 599 {
+			return status
+		}
+	}
+	return 0
+}
+
+func detectStreamInBandError(raw map[string]any) *streamInBandError {
+	if raw == nil {
+		return nil
+	}
+	if apiError, ok := raw["error"].(map[string]any); ok && apiError != nil {
+		message := stringValue(apiError["message"])
+		if message == "" {
+			message = "upstream returned an error"
+		}
+		status := extractInBandStatus(apiError)
+		if status == 0 {
+			status = extractInBandStatus(raw)
+		}
+		return &streamInBandError{message: message, status: status}
+	}
+	if apiError, ok := raw["error"].(string); ok && apiError != "" {
+		return &streamInBandError{message: apiError, status: extractInBandStatus(raw)}
+	}
+	if stringValue(raw["object"]) == "error" {
+		message := stringValue(raw["message"])
+		if message == "" {
+			message = "upstream returned an error"
+		}
+		return &streamInBandError{message: message, status: extractInBandStatus(raw)}
+	}
+	if stringValue(raw["type"]) == "error" {
+		message := stringValue(raw["message"])
+		if message == "" {
+			message = "upstream returned an error"
+		}
+		return &streamInBandError{message: message, status: extractInBandStatus(raw)}
+	}
+	if stringValue(raw["type"]) == "response.failed" {
+		message := "upstream response failed"
+		status := extractInBandStatus(raw)
+		if respObj, ok := raw["response"].(map[string]any); ok {
+			if apiError, ok := respObj["error"].(map[string]any); ok {
+				if m := stringValue(apiError["message"]); m != "" {
+					message = m
+				}
+				if status == 0 {
+					status = extractInBandStatus(apiError)
+				}
+			}
+			if status == 0 {
+				status = extractInBandStatus(respObj)
+			}
+		}
+		return &streamInBandError{message: message, status: status}
+	}
+	if s, ok := raw["status"].(map[string]any); ok {
+		if code := number(s["code"]); code != 0 {
+			return &streamInBandError{message: fmt.Sprintf("SenseNova status %d: %v", code, s["message"])}
+		}
+	}
+	return nil
+}
+
+func inBandErrorFromPayload(payload []byte) *streamInBandError {
+	if !bytes.Contains(payload, []byte(`"error"`)) && !bytes.Contains(payload, []byte(`"response.failed"`)) && !bytes.Contains(payload, []byte(`"status"`)) {
+		return nil
+	}
+	var raw map[string]any
+	if json.Unmarshal(payload, &raw) != nil {
+		return nil
+	}
+	return detectStreamInBandError(raw)
+}
+
 func (r *Router) stream(w http.ResponseWriter, resp *http.Response) (Usage, error) {
 	defer resp.Body.Close()
 	r.copyHeaders(w, resp.Header)
@@ -2169,6 +2278,7 @@ func (r *Router) stream(w http.ResponseWriter, resp *http.Response) (Usage, erro
 	defer releaseSSEReader(reader)
 	usage := Usage{Source: "unavailable"}
 	finishReason := ""
+	var inBandErr *streamInBandError
 	for {
 		line, err := readSSELine(reader, maxUpstreamResponseBody)
 		if len(line) > 0 {
@@ -2178,15 +2288,20 @@ func (r *Router) stream(w http.ResponseWriter, resp *http.Response) (Usage, erro
 			trimmed := bytes.TrimSpace(line)
 			if bytes.HasPrefix(trimmed, []byte("data:")) {
 				payload := bytes.TrimSpace(bytes.TrimPrefix(trimmed, []byte("data:")))
-				if u := usageFromJSON(payload); u.Source == "upstream" {
-					// Anthropic 的 usage 分段到达（message_start 带输入侧、
-					// message_delta 带累计输出侧）；合并而非覆盖，OpenAI 的
-					// 单帧 usage 语义不受影响。
-					usage = mergeUsage(usage, u)
-				}
-				// 收尾帧的 finish_reason 与 usage 可能不在同一帧到达，各记各的。
-				if finish := finishReasonFromPayload(payload); finish != "" {
-					finishReason = finish
+				if !bytes.Equal(payload, []byte("[DONE]")) {
+					if inBandErr == nil {
+						inBandErr = inBandErrorFromPayload(payload)
+					}
+					if u := usageFromJSON(payload); u.Source == "upstream" {
+						// Anthropic 的 usage 分段到达（message_start 带输入侧、
+						// message_delta 带累计输出侧）；合并而非覆盖，OpenAI 的
+						// 单帧 usage 语义不受影响。
+						usage = mergeUsage(usage, u)
+					}
+					// 收尾帧的 finish_reason 与 usage 可能不在同一帧到达，各记各的。
+					if finish := finishReasonFromPayload(payload); finish != "" {
+						finishReason = finish
+					}
 				}
 			}
 			if f != nil {
@@ -2196,6 +2311,12 @@ func (r *Router) stream(w http.ResponseWriter, resp *http.Response) (Usage, erro
 		if err != nil {
 			if err == io.EOF {
 				usage.FinishReason = finishReason
+				if inBandErr == nil && finishReason == "error" {
+					inBandErr = &streamInBandError{message: "upstream stream ended with finish_reason=error"}
+				}
+				if inBandErr != nil {
+					return usage, inBandErr
+				}
 				return usage, nil
 			}
 			return usage, err

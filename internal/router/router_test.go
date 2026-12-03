@@ -1912,3 +1912,148 @@ func TestCandidateUserAgentOverridesGlobal(t *testing.T) {
 		t.Fatalf("user_agent=%q", gotUA)
 	}
 }
+
+func TestStreamingInBandErrorsAccountingAndCooldown(t *testing.T) {
+	t.Run("chat envelope 502 forwards raw frame and cools candidate", func(t *testing.T) {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"error\":{\"message\":\"upstream down\",\"raw_status_code\":502}}\n\ndata: [DONE]\n\n"))
+		}))
+		defer upstream.Close()
+		r, db := newZcodeTestRouter(t, Candidate{ID: "c1", BaseURL: upstream.URL + "/v1", Model: "m1"})
+		rec := postJSON(t, r, "/v1/chat/completions", `{"model":"zcode","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status=%d", rec.Code)
+		}
+		if !strings.Contains(rec.Body.String(), `"upstream down"`) {
+			t.Fatalf("raw error frame not forwarded: %s", rec.Body.String())
+		}
+		var kind string
+		var status int
+		if err := db.QueryRow(`SELECT error_kind, status_code FROM llm_requests`).Scan(&kind, &status); err != nil {
+			t.Fatal(err)
+		}
+		if kind != "stream" || status != 502 {
+			t.Fatalf("kind=%q status=%d want stream/502", kind, status)
+		}
+		r.mu.Lock()
+		st := r.states["c1"]
+		r.mu.Unlock()
+		if st == nil || st.failures == 0 || !st.until.After(time.Now()) {
+			t.Fatalf("expected cooldown for 502 in-band error, state=%+v", st)
+		}
+	})
+
+	t.Run("chat finish_reason error forwards frame and cools candidate", func(t *testing.T) {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"id\":\"1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n"))
+			_, _ = w.Write([]byte("data: {\"id\":\"1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"error\"}]}\n\n"))
+			_, _ = w.Write([]byte("data: [DONE]\n\n"))
+		}))
+		defer upstream.Close()
+		r, db := newZcodeTestRouter(t, Candidate{ID: "c2", BaseURL: upstream.URL + "/v1", Model: "m1", MistralCompat: true})
+		rec := postJSON(t, r, "/v1/chat/completions", `{"model":"zcode","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"finish_reason":"error"`) {
+			t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var kind string
+		if err := db.QueryRow(`SELECT error_kind FROM llm_requests`).Scan(&kind); err != nil || kind != "stream" {
+			t.Fatalf("kind=%q err=%v", kind, err)
+		}
+		r.mu.Lock()
+		st := r.states["c2"]
+		r.mu.Unlock()
+		if st == nil || st.failures == 0 || !st.until.After(time.Now()) {
+			t.Fatalf("expected cooldown for finish_reason=error, state=%+v", st)
+		}
+	})
+
+	t.Run("mistral flat 400 error normalizes envelope and skips cooldown", func(t *testing.T) {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"object\":\"error\",\"message\":\"invalid arg\",\"type\":\"invalid_request_error\",\"raw_status_code\":400}\n\ndata: [DONE]\n\n"))
+		}))
+		defer upstream.Close()
+		r, db := newZcodeTestRouter(t, Candidate{ID: "c3", BaseURL: upstream.URL + "/v1", Model: "m1", MistralCompat: true})
+		rec := postJSON(t, r, "/v1/chat/completions", `{"model":"zcode","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status=%d", rec.Code)
+		}
+		body := rec.Body.String()
+		if !strings.Contains(body, `"message":"invalid arg"`) {
+			t.Fatalf("expected OpenAI envelope, got: %s", body)
+		}
+		if strings.Contains(body, `"object":"error"`) || strings.Contains(body, "raw_status_code") {
+			t.Fatalf("flat error or raw_status_code leaked: %s", body)
+		}
+		var kind string
+		var status int
+		if err := db.QueryRow(`SELECT error_kind, status_code FROM llm_requests`).Scan(&kind, &status); err != nil {
+			t.Fatal(err)
+		}
+		if kind != "stream_client" || status != 400 {
+			t.Fatalf("kind=%q status=%d want stream_client/400", kind, status)
+		}
+		r.mu.Lock()
+		st := r.states["c3"]
+		r.mu.Unlock()
+		if st != nil && (st.failures > 0 || st.until.After(time.Now())) {
+			t.Fatalf("400 client error must not cool candidate: %+v", st)
+		}
+	})
+
+	t.Run("responses via chat finish_reason error emits error event and cools", func(t *testing.T) {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"id\":\"1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"part\"},\"finish_reason\":null}]}\n\n"))
+			_, _ = w.Write([]byte("data: {\"id\":\"1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"error\"}]}\n\n"))
+			_, _ = w.Write([]byte("data: [DONE]\n\n"))
+		}))
+		defer upstream.Close()
+		r, db := newZcodeTestRouter(t, Candidate{ID: "c4", BaseURL: upstream.URL + "/v1", Model: "m1", MistralCompat: true, ResponsesViaChatCompletions: true})
+		rec := postJSON(t, r, "/v1/responses", `{"model":"zcode","stream":true,"input":"hi"}`)
+		body := rec.Body.String()
+		if !strings.Contains(body, "event: error") || strings.Contains(body, "event: response.completed") {
+			t.Fatalf("unexpected responses SSE output:\n%s", body)
+		}
+		var kind string
+		if err := db.QueryRow(`SELECT error_kind FROM llm_requests`).Scan(&kind); err != nil || kind != "stream" {
+			t.Fatalf("kind=%q err=%v", kind, err)
+		}
+		r.mu.Lock()
+		st := r.states["c4"]
+		r.mu.Unlock()
+		if st == nil || st.failures == 0 || !st.until.After(time.Now()) {
+			t.Fatalf("expected cooldown, state=%+v", st)
+		}
+	})
+
+	t.Run("responses via chat flat 400 error emits error event without cooldown", func(t *testing.T) {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"object\":\"error\",\"message\":\"bad prompt\",\"type\":\"invalid_request_error\",\"raw_status_code\":400}\n\ndata: [DONE]\n\n"))
+		}))
+		defer upstream.Close()
+		r, db := newZcodeTestRouter(t, Candidate{ID: "c5", BaseURL: upstream.URL + "/v1", Model: "m1", MistralCompat: true, ResponsesViaChatCompletions: true})
+		rec := postJSON(t, r, "/v1/responses", `{"model":"zcode","stream":true,"input":"hi"}`)
+		body := rec.Body.String()
+		if !strings.Contains(body, "event: error") || !strings.Contains(body, "bad prompt") || strings.Contains(body, "event: response.completed") {
+			t.Fatalf("unexpected responses SSE output:\n%s", body)
+		}
+		var kind string
+		var status int
+		if err := db.QueryRow(`SELECT error_kind, status_code FROM llm_requests`).Scan(&kind, &status); err != nil {
+			t.Fatal(err)
+		}
+		if kind != "stream_client" || status != 400 {
+			t.Fatalf("kind=%q status=%d want stream_client/400", kind, status)
+		}
+		r.mu.Lock()
+		st := r.states["c5"]
+		r.mu.Unlock()
+		if st != nil && (st.failures > 0 || st.until.After(time.Now())) {
+			t.Fatalf("400 error must not cool candidate: %+v", st)
+		}
+	})
+}

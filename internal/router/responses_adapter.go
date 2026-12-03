@@ -334,6 +334,9 @@ func (r *Router) streamChatAsResponses(w http.ResponseWriter, resp *http.Respons
 				if json.Unmarshal(payload, &raw) == nil {
 					if streamErr := senseStatusError(raw); streamErr != nil {
 						state.fail(streamErr)
+						if flush != nil {
+							flush.Flush()
+						}
 						return usage, streamErr
 					}
 					data := senseData(raw)
@@ -341,6 +344,15 @@ func (r *Router) streamChatAsResponses(w http.ResponseWriter, resp *http.Respons
 						usage = u
 					}
 					state.consume(data)
+					if state.finish == "error" {
+						streamErr := &streamInBandError{message: "upstream stream ended with finish_reason=error"}
+						state.fail(streamErr)
+						if flush != nil {
+							flush.Flush()
+						}
+						usage.FinishReason = state.finish
+						return usage, streamErr
+					}
 					if flush != nil {
 						flush.Flush()
 					}
@@ -551,7 +563,14 @@ func chatDataToResponse(data map[string]any, id, model string) map[string]any {
 		}
 	}
 	status, incomplete := responseStatus(finish)
-	return responseBase(id, model, time.Now().Unix(), status, incomplete, output, usageFromMap(data))
+	resp := responseBase(id, model, time.Now().Unix(), status, incomplete, output, usageFromMap(data))
+	if status == "failed" {
+		resp["error"] = map[string]any{
+			"code":    "upstream_error",
+			"message": "upstream completed with finish_reason=error",
+		}
+	}
+	return resp
 }
 
 func responseStatus(finish string) (string, any) {
@@ -560,6 +579,8 @@ func responseStatus(finish string) (string, any) {
 		return "incomplete", map[string]any{"reason": "max_output_tokens"}
 	case "content_filter":
 		return "incomplete", map[string]any{"reason": "content_filter"}
+	case "error":
+		return "failed", nil
 	default:
 		return "completed", nil
 	}
@@ -621,20 +642,8 @@ func senseData(raw map[string]any) map[string]any {
 	return raw
 }
 func senseStatusError(raw map[string]any) error {
-	if apiError, ok := raw["error"].(map[string]any); ok {
-		message, _ := apiError["message"].(string)
-		if message == "" {
-			message = "upstream returned an error"
-		}
-		return fmt.Errorf("%s", message)
-	}
-	if apiError, ok := raw["error"].(string); ok && apiError != "" {
-		return fmt.Errorf("%s", apiError)
-	}
-	if s, ok := raw["status"].(map[string]any); ok {
-		if code := number(s["code"]); code != 0 {
-			return fmt.Errorf("SenseNova status %d: %v", code, s["message"])
-		}
+	if err := detectStreamInBandError(raw); err != nil {
+		return err
 	}
 	return nil
 }
