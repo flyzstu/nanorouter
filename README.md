@@ -338,6 +338,7 @@ routes:
         model: coder-model
         expose_as: qwen-coder
   qwen-subscription:
+    reasoning_levels: [none, minimal, low, medium, high, xhigh, max]
     candidates:
       - id: qwen-sub-qwen4-max
         qwen_subscription: true
@@ -349,7 +350,9 @@ routes:
 `base_url` 两条线都可省略：免费线由凭据 `resource_url` 动态决定（缺省
 DashScope 兼容端点），订阅线缺省 `https://api.qwen.ai/compatible-mode/v1`。
 免费线推理带 `QwenCode/0.29.1` UA 与 `X-DashScope-*` 指纹头；订阅线带
-Bearer + QwenCode UA（core 主线形状）。
+Bearer + QwenCode UA（core 主线形状）。订阅线支持原生 `reasoning_effort`
+思考强度档位（实测 2026-12-04，全档位透传可用），路由声明
+`reasoning_levels` 后经 `/v1/models` 发布给下游。
 自有凭据提前 30s 自动刷新（单飞锁）；**官方源永不刷新**——订阅线
 refresh_token 每次刷新必轮换，替官方刷新会把官方 CLI 静默登出。
 完整示例见 `config.example.qwen.yaml`，流程与合同细节见 [QWEN.md](QWEN.md)。

@@ -33,6 +33,10 @@ routes:
 
   qwen-subscription:
     label: Qwen 订阅
+    # 订阅线接受原生 reasoning_effort（2026-12-04 实测：none/minimal/low/
+    # medium/high/xhigh/max 全通过，非法档位 400）。网关逐字透传、不做
+    # 映射；thinking_budget 与 reasoning_effort 互斥，同传会被上游 400。
+    reasoning_levels: [none, minimal, low, medium, high, xhigh, max]
     candidates:
       - id: qwen-sub-qwen4-max
         qwen_subscription: true

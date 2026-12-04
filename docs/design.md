@@ -288,7 +288,11 @@ vibe_catalog / llama_server / simulate_opencode / mistral_compat 冲突。
 CacheControl + AuthType）；订阅线 Bearer + QwenCode UA 单头（core 主线
 default.ts 形状；harness 仅 Bearer 的分歧记录于 QWEN.md）。请求体特征（metadata.sessionId/promptId、
 preserve_thinking、cache_control 断点）不移植：网关无 CLI 会话上下文，
-这些是改语义/计费的载荷旋钮，头合同已满足指纹要求。两处刻意偏离上游的
+这些是改语义/计费的载荷旋钮，头合同已满足指纹要求。`reasoning_effort`
+是例外——网关不注入也不映射，下游带了就逐字透传；订阅线上游全档位接受
+（2026-12-04 实测 none/minimal/low/medium/high/xhigh/max → 200，非法档位
+与 thinking_budget+effort 同传 → 400），路由配 `reasoning_levels` 即可经
+`/v1/models` 发布档位。两处刻意偏离上游的
 凭据语义（expiry 缺失不刷新、刷新缺 resource_url 保留旧值）见 QWEN.md。
 
 ## go-json 的位置

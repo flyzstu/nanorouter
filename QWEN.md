@@ -106,6 +106,20 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 - access token 约 15 分钟短命；刷新响应**必须**携带新 refresh_token（上游
   schema 强制轮换），body `error=invalid_grant` → 删自有凭据提示重新登录
 
+### 订阅线 reasoning_effort（2026-12-04 实测）
+
+上游原生接受 OpenAI 形状顶层 `reasoning_effort`：`none`/`minimal`/`low`/
+`medium`/`high`/`xhigh`/`max` 全档位 200（qwen4-max、qwen3.8-max、
+qwen3.8-flash 三模型验证），`none` 关思考（reasoning_content 空、
+reasoning_tokens=0），非法档位（如 `turbo`）400
+`'reasoning_effort' must be one of: ...`。`thinking_budget` 与
+`reasoning_effort` 同传 400（上游合同互斥，两参数自动互相映射）。网关
+不注入、不映射，逐字透传；`/v1/responses` 的 `reasoning.effort` 经
+responses_via_chat_completions 折成 `reasoning_effort` 后同样生效
+（reasoning summary 不产出发行、仅 usage.reasoning_tokens 可见）。档位
+声明走路由级 `reasoning_levels`（见 config.example.qwen.yaml），经
+`/v1/models` 的 `metadata.supported_reasoning_levels` 发布。
+
 ## 凭据解析顺序
 
 1. `api_key_env` 环境变量（测试/代理逃生门，命中后不读任何文件）
